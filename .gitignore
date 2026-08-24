@@ -1,26 +1,32 @@
-# Go
-bin/
-*.exe
-
-# Python
-ml/.venv/
-ml/__pycache__/
-ml/**/__pycache__/
-*.pyc
+# ── Python ───────────────────────────────────────────────────────────────────
+.venv/
+__pycache__/
+*.py[cod]
 *.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
 
-# Data — never commit raw datasets
-ml/data/*.csv
-ml/data/*.parquet
-ml/data/*.zip
+# ── Data — never commit raw datasets ─────────────────────────────────────────
+# The IEEE-CIS Fraud Detection data is distributed under Kaggle's competition
+# rules, which prohibit redistribution. Download it yourself (see ml/README.md).
+ml/data/*
+!ml/data/.gitkeep
+*.csv
+*.parquet
+*.zip
 
-# Models — the trained artifacts ARE the thesis deliverable, so they are tracked.
-# (ONNX, LightGBM pickles, encoders, background sample, feature order.)
+# ── Models ───────────────────────────────────────────────────────────────────
+# The trained artifacts ARE the thesis deliverable and are deliberately tracked:
+# ml/models/*.onnx, *_lgbm.pkl, encoders_*.pkl, background_*.npy,
+# feature_order_*.txt. Do not add an ignore rule for them.
 
-# Environment
+# ── Environment ──────────────────────────────────────────────────────────────
 .env
+.env.local
 *.env.local
 
-# IDE
+# ── OS / editor ──────────────────────────────────────────────────────────────
+.DS_Store
+._*
 .idea/
 .vscode/
