@@ -18,7 +18,7 @@ from velocity import VelocityStore
 load_dotenv()
 
 # ── Config ───────────────────────────────────────────────────────────────────
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6380")  # 6380 — see docker-compose.yml
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://localhost:8001/infer")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "txwatch.decisions")

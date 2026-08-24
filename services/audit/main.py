@@ -11,7 +11,7 @@ load_dotenv()
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "txwatch.decisions")
 KAFKA_GROUP_ID = os.getenv("KAFKA_GROUP_ID", "audit-service")
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://txwatch:txwatch@localhost:5432/txwatch")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://txwatch:txwatch@localhost:5433/txwatch")  # 5433 — see docker-compose.yml
 
 # ── Database setup ────────────────────────────────────────────────────────────
 def get_connection():
