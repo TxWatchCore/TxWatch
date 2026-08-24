@@ -20,6 +20,7 @@ decorator==5.2.1
 defusedxml==0.7.1
 executing==2.2.1
 fastjsonschema==2.21.2
+flatbuffers==25.12.19
 fonttools==4.62.1
 fqdn==1.5.1
 h11==0.16.0
@@ -67,6 +68,7 @@ notebook_shim==0.2.4
 numpy==2.4.4
 onnx==1.21.0
 onnxmltools==1.16.0
+onnxruntime==1.27.0
 packaging==26.2
 pandas==3.0.3
 pandocfilters==1.5.1

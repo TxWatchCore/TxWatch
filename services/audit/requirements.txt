@@ -1,3 +1,4 @@
+# TxWatch audit service — Python 3.13
 fastapi==0.115.0
 uvicorn==0.29.0
 kafka-python-ng==2.2.3

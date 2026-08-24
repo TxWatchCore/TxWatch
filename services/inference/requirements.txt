@@ -1,11 +1,15 @@
+# TxWatch inference sidecar — Python 3.13
+# Exact pins only. scikit-learn is held at 1.8.0 to match ml/requirements.txt:
+# txwatch_v3_lgbm.pkl embeds an LGBMClassifier whose internal LabelEncoder was
+# pickled by 1.8.0, and unpickling it under 1.9.x raises InconsistentVersionWarning.
 fastapi==0.115.0
 uvicorn==0.29.0
-onnxruntime==1.27.0
-numpy==1.26.4
 pydantic==2.9.0
 python-dotenv==1.0.1
-lightgbm
-shap
-requests
-pandas
-scikit-learn
+onnxruntime==1.27.0
+numpy==2.4.6
+pandas==3.0.3
+scikit-learn==1.8.0
+lightgbm==4.6.0
+shap==0.52.0
+requests==2.34.2
