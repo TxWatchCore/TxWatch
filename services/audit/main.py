@@ -28,6 +28,7 @@ def setup_schema(conn):
                 decision VARCHAR(20) NOT NULL,
                 features JSONB,
                 shap_values JSONB,
+                explanation JSONB,
                 model_version VARCHAR(50),
                 explanation_strategy VARCHAR(50),
                 feature_ms FLOAT,
@@ -49,6 +50,8 @@ def setup_schema(conn):
                 created_at TIMESTAMPTZ DEFAULT NOW()
             );
         """)
+        # Migrate pre-existing tables that were created before the explanation column
+        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS explanation JSONB;")
         conn.commit()
     print("Schema ready.")
 
@@ -58,11 +61,11 @@ def insert_decision(conn, event: dict):
         cur.execute("""
             INSERT INTO decisions (
                 transaction_id, risk_score, decision, features,
-                shap_values, model_version, explanation_strategy,
+                shap_values, explanation, model_version, explanation_strategy,
                 feature_ms, inference_ms, shap_ms, total_ms
             ) VALUES (
                 %(transaction_id)s, %(risk_score)s, %(decision)s,
-                %(features)s, %(shap_values)s, %(model_version)s,
+                %(features)s, %(shap_values)s, %(explanation)s, %(model_version)s,
                 %(explanation_strategy)s, %(feature_ms)s,
                 %(inference_ms)s, %(shap_ms)s, %(total_ms)s
             )
@@ -73,6 +76,7 @@ def insert_decision(conn, event: dict):
             "decision": event.get("decision"),
             "features": json.dumps(event.get("features", {})),
             "shap_values": json.dumps(event.get("shap_values", {})),
+            "explanation": json.dumps(event.get("explanation")) if event.get("explanation") is not None else None,
             "model_version": event.get("model_version"),
             "explanation_strategy": event.get("shap_strategy"),
             "feature_ms": event.get("feature_ms"),

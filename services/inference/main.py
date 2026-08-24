@@ -17,22 +17,64 @@ from shap_strategies import load_strategy
 load_dotenv()
 
 # ── Config ───────────────────────────────────────────────────────────────────
-MODEL_PATH = os.getenv("MODEL_PATH", "../../ml/models/txwatch_v2.onnx")
-LGBM_PATH = os.getenv("LGBM_PATH", "../../ml/models/txwatch_v2_lgbm.pkl")
-MODEL_VERSION = os.getenv("MODEL_VERSION", "v2")
-THRESHOLD = float(os.getenv("THRESHOLD", "0.83"))
+MODEL_PATH = os.getenv("MODEL_PATH", "../../ml/models/txwatch_v3.onnx")
+LGBM_PATH = os.getenv("LGBM_PATH", "../../ml/models/txwatch_v3_lgbm.pkl")
+MODEL_VERSION = os.getenv("MODEL_VERSION", "v3")
+# Decision thresholds (v3, chosen for high-precision auto-block on the held-out set):
+#   BLOCK  >= 0.90  -> precision 0.71, recall 0.35  (593 false blocks vs 1799 at 0.83)
+#   FLAG   0.50-0.90 -> routed to manual review
+#   APPROVE < 0.50
+THRESHOLD = float(os.getenv("THRESHOLD", "0.90"))
+FLAG_THRESHOLD = float(os.getenv("FLAG_THRESHOLD", "0.50"))
 SHAP_STRATEGY = os.getenv("SHAP_STRATEGY", "exact_tree")
-BACKGROUND_PATH = os.getenv("BACKGROUND_PATH", "../../ml/models/background.npy")
+BACKGROUND_PATH = os.getenv("BACKGROUND_PATH", "../../ml/models/background_v3.npy")
+
+# ── Config (cont.) ─────────────────────────────────────────────────────────────
+TOP_FACTORS = int(os.getenv("TOP_FACTORS", "5"))
 
 # ── Model state ──────────────────────────────────────────────────────────────
 model_session: Optional[rt.InferenceSession] = None
 model_input_name: Optional[str] = None
 lgbm_model = None
 shap_strategy = None
+feature_names: list[str] = []
+
+
+def build_explanation(shap_values: Optional[dict], top_k: int = TOP_FACTORS) -> Optional[dict]:
+    """Turn a {feature_index: shap_value} dict into human-readable, ranked reason codes.
+
+    Maps each index to its real feature name and returns the top_k factors by
+    absolute contribution, with the sign expressed as a fraud direction.
+    """
+    if not shap_values:
+        return None
+
+    factors = []
+    for idx_str, value in shap_values.items():
+        if value == 0.0:
+            continue  # skipped/zeroed features carry no signal
+        idx = int(idx_str)
+        name = feature_names[idx] if idx < len(feature_names) else f"feature_{idx}"
+        factors.append((name, float(value)))
+
+    factors.sort(key=lambda kv: abs(kv[1]), reverse=True)
+    top = factors[:top_k]
+
+    return {
+        "top_factors": [
+            {
+                "feature": name,
+                "contribution": round(value, 6),
+                "direction": "increases_risk" if value > 0 else "decreases_risk",
+            }
+            for name, value in top
+        ],
+        "num_features_considered": len(factors),
+    }
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global model_session, model_input_name, lgbm_model, shap_strategy
+    global model_session, model_input_name, lgbm_model, shap_strategy, feature_names
 
     # Load ONNX model
     print(f"Loading ONNX model from {MODEL_PATH}...")
@@ -45,6 +87,10 @@ async def lifespan(app: FastAPI):
     with open(LGBM_PATH, "rb") as f:
         lgbm_model = pickle.load(f)
     print("LightGBM model loaded.")
+
+    # Recover real feature names from the trained model (index-aligned)
+    feature_names = list(lgbm_model.booster_.feature_name())
+    print(f"Loaded {len(feature_names)} feature names for explanations.")
 
     # Load background dataset
     print(f"Loading background data from {BACKGROUND_PATH}...")
@@ -86,6 +132,7 @@ class InferenceResponse(BaseModel):
     transaction_id: str
     risk_score: float
     decision: str
+    explanation: Optional[dict] = None
     shap_values: Optional[dict] = None
     model_version: str
     shap_strategy: str
@@ -121,7 +168,7 @@ async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
     # ── Decision ─────────────────────────────────────────────────────────────
     if risk_score >= THRESHOLD:
         decision = "BLOCK"
-    elif risk_score >= 0.5:
+    elif risk_score >= FLAG_THRESHOLD:
         decision = "FLAG"
     else:
         decision = "APPROVE"
@@ -144,6 +191,7 @@ async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
         transaction_id=req.transaction_id,
         risk_score=round(risk_score, 6),
         decision=decision,
+        explanation=build_explanation(shap_values),
         shap_values=shap_values,
         model_version=MODEL_VERSION,
         shap_strategy=SHAP_STRATEGY,

@@ -14,8 +14,8 @@ ml/data/*.csv
 ml/data/*.parquet
 ml/data/*.zip
 
-# Models — commit only explicitly when ready
-ml/models/*.onnx
+# Models — the trained artifacts ARE the thesis deliverable, so they are tracked.
+# (ONNX, LightGBM pickles, encoders, background sample, feature order.)
 
 # Environment
 .env

@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import pickle
 import httpx
 import numpy as np
 import redis.asyncio as aioredis
@@ -21,19 +22,39 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 INFERENCE_URL = os.getenv("INFERENCE_URL", "http://localhost:8001/infer")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "txwatch.decisions")
+ENCODERS_PATH = os.getenv("ENCODERS_PATH", "../../ml/models/encoders_v3.pkl")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8002"))
+
+# ── v3 feature contract — MUST match ml/training/train_v3.py order exactly ─────
+RAW_FEATURES = [
+    "TransactionDT", "TransactionAmt", "ProductCD",
+    "card1", "card2", "card3", "card4", "card5", "card6",
+    "addr1", "addr2", "dist1", "dist2",
+    "P_emaildomain", "R_emaildomain",
+]
+MATCH_FEATURES = [f"M{i}" for i in range(1, 10)]      # M1..M9 (categorical T/F)
+RECENCY_FEATURES = [f"D{i}" for i in range(1, 16)]    # D1..D15 (numeric)
+FEATURE_ORDER = RAW_FEATURES + MATCH_FEATURES + RECENCY_FEATURES  # 39 features
+CATEGORICAL = {"ProductCD", "card4", "card6", "P_emaildomain", "R_emaildomain", *MATCH_FEATURES}
+MISSING = -999.0
 
 # ── State ─────────────────────────────────────────────────────────────────────
 redis_client: Optional[aioredis.Redis] = None
 velocity_store: Optional[VelocityStore] = None
 http_client: Optional[httpx.AsyncClient] = None
 kafka_producer: Optional[KafkaProducer] = None
+encoders: dict = {}
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global redis_client, velocity_store, http_client, kafka_producer
+    global redis_client, velocity_store, http_client, kafka_producer, encoders
+
+    print(f"Loading categorical encoders from {ENCODERS_PATH}...")
+    with open(ENCODERS_PATH, "rb") as f:
+        encoders = pickle.load(f)
+    print(f"Loaded encoders for: {sorted(encoders.keys())}")
 
     print(f"Connecting to Redis at {REDIS_URL}...")
     redis_client = aioredis.from_url(REDIS_URL, decode_responses=False)
@@ -83,11 +104,38 @@ class TransactionRequest(BaseModel):
     addr2: float
     dist1: float
     dist2: float
+    # Match flags (T/F) — optional; absent fields are treated as missing
+    m1: Optional[str] = None
+    m2: Optional[str] = None
+    m3: Optional[str] = None
+    m4: Optional[str] = None
+    m5: Optional[str] = None
+    m6: Optional[str] = None
+    m7: Optional[str] = None
+    m8: Optional[str] = None
+    m9: Optional[str] = None
+    # Recency timedeltas (days since prior events) — optional
+    d1: Optional[float] = None
+    d2: Optional[float] = None
+    d3: Optional[float] = None
+    d4: Optional[float] = None
+    d5: Optional[float] = None
+    d6: Optional[float] = None
+    d7: Optional[float] = None
+    d8: Optional[float] = None
+    d9: Optional[float] = None
+    d10: Optional[float] = None
+    d11: Optional[float] = None
+    d12: Optional[float] = None
+    d13: Optional[float] = None
+    d14: Optional[float] = None
+    d15: Optional[float] = None
 
 class DecisionResponse(BaseModel):
     transaction_id: str
     risk_score: float
     decision: str
+    explanation: Optional[dict] = None
     shap_values: Optional[dict] = None
     model_version: str
     shap_strategy: str
@@ -97,35 +145,50 @@ class DecisionResponse(BaseModel):
     feature_ms: float
 
 # ── Feature extraction ────────────────────────────────────────────────────────
-CATEGORICAL_MAPS = {
-    "product_cd": {"W": 0, "H": 1, "C": 2, "S": 3, "R": 4},
-    "card4": {"visa": 0, "mastercard": 1, "american express": 2, "discover": 3},
-    "card6": {"debit": 0, "credit": 1, "debit or credit": 2, "charge card": 3},
-}
+def _encode_categorical(feature: str, value) -> float:
+    """Encode a categorical value using the trained {class -> index} mapping.
 
-def encode_categorical(value: str, mapping: dict) -> float:
-    return float(mapping.get(value.lower(), -1))
+    Unseen / missing values map to the 'unknown' class the model was trained with
+    (falling back to index 0 if the mapping has no such class).
+    """
+    mapping = encoders[feature]
+    key = "unknown" if value is None else str(value)
+    if key not in mapping:
+        key = "unknown" if "unknown" in mapping else next(iter(mapping))
+    return float(mapping[key])
 
-def extract_static_features(req: TransactionRequest) -> list[float]:
+
+def build_feature_vector(req: TransactionRequest) -> list[float]:
+    """Build the 39-value v3 feature vector in FEATURE_ORDER.
+
+    Raw values come straight from the request; categoricals are label-encoded with
+    the trained encoders; missing numerics use the -999 sentinel used in training.
+    No padding — every slot is a feature the model was actually trained on.
     """
-    Extract static features from the transaction payload.
-    Order must match the training feature order.
-    """
-    return [
-        float(req.transaction_dt),
-        float(req.amount),
-        encode_categorical(req.product_cd, CATEGORICAL_MAPS["product_cd"]),
-        float(req.card1),
-        float(req.card2),
-        float(req.card3),
-        encode_categorical(req.card4, CATEGORICAL_MAPS["card4"]),
-        float(req.card5),
-        encode_categorical(req.card6, CATEGORICAL_MAPS["card6"]),
-        float(req.addr1),
-        float(req.addr2),
-        float(req.dist1),
-        float(req.dist2),
-    ]
+    # Map each model feature name to its value on the request payload.
+    src = {
+        "TransactionDT": req.transaction_dt,
+        "TransactionAmt": req.amount,
+        "ProductCD": req.product_cd,
+        "card1": req.card1, "card2": req.card2, "card3": req.card3,
+        "card4": req.card4, "card5": req.card5, "card6": req.card6,
+        "addr1": req.addr1, "addr2": req.addr2,
+        "dist1": req.dist1, "dist2": req.dist2,
+        "P_emaildomain": req.p_emaildomain, "R_emaildomain": req.r_emaildomain,
+    }
+    for i, m in enumerate(MATCH_FEATURES, start=1):
+        src[m] = getattr(req, f"m{i}")
+    for i, d in enumerate(RECENCY_FEATURES, start=1):
+        src[d] = getattr(req, f"d{i}")
+
+    vector = []
+    for feat in FEATURE_ORDER:
+        value = src[feat]
+        if feat in CATEGORICAL:
+            vector.append(_encode_categorical(feat, value))
+        else:
+            vector.append(MISSING if value is None else float(value))
+    return vector
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/health")
@@ -145,29 +208,23 @@ async def score(req: TransactionRequest):
     # ── Feature extraction ────────────────────────────────────────────────────
     feature_start = time.perf_counter()
 
-    static_features = extract_static_features(req)
-    velocity_features = await velocity_store.get_velocity_features(req.user_id)
-
-    velocity_vector = [
-        float(velocity_features["velocity_count_1h"]),
-        float(velocity_features["velocity_amount_1h"]),
-        float(velocity_features["velocity_count_6h"]),
-        float(velocity_features["velocity_amount_6h"]),
-        float(velocity_features["velocity_count_24h"]),
-        float(velocity_features["velocity_amount_24h"]),
-    ]
-
-    base_features = static_features + velocity_vector
-    padding = [0.0] * (432 - len(base_features))
-    full_feature_vector = base_features + padding
+    full_feature_vector = build_feature_vector(req)  # 39 features, v3 order, no padding
 
     feature_ms = (time.perf_counter() - feature_start) * 1000
 
-    await velocity_store.record_transaction(
-        user_id=req.user_id,
-        transaction_id=req.transaction_id,
-        amount=req.amount,
-    )
+    # Record the transaction for velocity tracking. NOTE: v3 does not consume
+    # velocity as a model feature (IEEE-CIS has no per-user history to train it),
+    # so this keeps the Redis history warm for future use / dashboards only.
+    # The write is non-critical to scoring: if Redis is unavailable we log and
+    # continue, so fraud scoring is not interrupted by a velocity-store outage.
+    try:
+        await velocity_store.record_transaction(
+            user_id=req.user_id,
+            transaction_id=req.transaction_id,
+            amount=req.amount,
+        )
+    except Exception as e:
+        print(f"[feature] velocity record skipped — Redis unavailable: {e}")
 
     # ── Call inference sidecar ────────────────────────────────────────────────
     payload = {
@@ -189,6 +246,7 @@ async def score(req: TransactionRequest):
         "transaction_id": result["transaction_id"],
         "risk_score": result["risk_score"],
         "decision": result["decision"],
+        "explanation": result.get("explanation"),
         "shap_values": result.get("shap_values"),
         "model_version": result["model_version"],
         "shap_strategy": result["shap_strategy"],
@@ -203,6 +261,7 @@ async def score(req: TransactionRequest):
         transaction_id=result["transaction_id"],
         risk_score=result["risk_score"],
         decision=result["decision"],
+        explanation=result.get("explanation"),
         shap_values=result.get("shap_values"),
         model_version=result["model_version"],
         shap_strategy=result["shap_strategy"],
