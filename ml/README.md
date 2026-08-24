@@ -7,9 +7,16 @@ The services consume the deployed artifact: `models/txwatch_v3.onnx` (plus
 ## Dataset
 IEEE-CIS Fraud Detection (Kaggle)
 Download from: https://www.kaggle.com/competitions/ieee-fraud-detection/data
-Place files in `data/` — this directory is gitignored.
+Place `train_transaction.csv` and `train_identity.csv` in `data/`.
+
+`data/` is gitignored and stays that way: Kaggle's competition rules prohibit
+redistributing the dataset, so it can never be committed here. You need it only
+to retrain or re-evaluate — the tracked artifacts in `models/` are enough to run
+the services.
 
 ## Setup
+Python 3.13 (see ../.python-version). All dependencies are pinned exactly.
+
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt

@@ -10,22 +10,25 @@ Real-time card-transaction fraud detection. Trains a gradient-boosted model on t
 txwatch/
 ├── ml/                     # training pipeline (working)
 │   ├── training/           # train / evaluate scripts
-│   ├── data/               # raw CSVs, gitignored
-│   ├── models/             # trained ONNX + encoder artifacts
+│   ├── data/               # raw CSVs — gitignored, download separately
+│   ├── models/             # trained ONNX + LightGBM + encoder artifacts (tracked)
 │   └── notebooks/          # feature exploration
-├── services/               # runtime services (scaffolded)
-│   ├── inference/          # ONNX scoring + SHAP explainability
-│   ├── feature/            # Redis-backed velocity features
-│   ├── decision/           # threshold policy → allow/review/block
-│   ├── gateway/            # public entrypoint, idempotency
-│   └── audit/              # Kafka consumer → PostgreSQL trail
-├── docs/adr/               # architecture decision records
-└── docker-compose.yml      # local stack (empty for now)
+├── services/
+│   ├── inference/          # implemented — ONNX scoring + SHAP explainability
+│   ├── feature/            # implemented — v3 feature assembly, Redis velocity
+│   ├── audit/              # implemented — Kafka consumer → PostgreSQL trail
+│   ├── decision/           # scaffolded — threshold policy → allow/review/block
+│   └── gateway/            # scaffolded — public entrypoint, idempotency
+├── docs/                   # diagrams, SHAP benchmark results, adr/
+├── demo_v3.py              # end-to-end walkthrough against a running stack
+└── docker-compose.yml      # Redis, PostgreSQL, Kafka, Zookeeper
 ```
 
 ## Model
 
 **Dataset:** IEEE-CIS Fraud Detection ([Kaggle competition](https://www.kaggle.com/competitions/ieee-fraud-detection/data)) — 590,540 transactions, 3.5% fraud base rate.
+
+> The raw data is **not** in this repository and cannot be. Kaggle's competition rules prohibit redistributing it, so `ml/data/` is gitignored and you must download the CSVs yourself from the link above. The trained artifacts in [ml/models/](ml/models/) are derived work and *are* tracked, so the services run without the dataset — only retraining needs it.
 
 **Algorithm:** LightGBM classifier, `scale_pos_weight` set to the negative/positive ratio to handle class imbalance. Exported to ONNX via `onnxmltools` so the inference service can run without Python.
 
@@ -55,33 +58,63 @@ pip install -r requirements.txt
 python training/train.py        # curated 18-feature v1
 python training/train_full.py   # full-feature v2
 python training/train_v3.py     # deployed 39-feature v3 (real, suppliable features)
-python training/evaluate.py     # compare v1 vs v2 on held-out split
+python training/evaluate.py     # score v1/v2/v3 on one shared held-out split
 ```
 
 macOS note: LightGBM's wheel dynamically loads OpenMP. If `import lightgbm` fails with `Library not loaded: @rpath/libomp.dylib`, install it with `brew install libomp`.
 
 ### SHAP explainability benchmark
 
-The inference service can attach SHAP top-k contributions to every decision. [services/inference/benchmark.py](services/inference/benchmark.py) measures the seven strategies against exact TreeSHAP on the v3 model — regenerate with `python benchmark.py` (writes [docs/benchmark_results.json](docs/benchmark_results.json)).
+The inference service can attach SHAP top-k contributions to every decision. [services/inference/benchmark.py](services/inference/benchmark.py) measures the seven strategies against exact TreeSHAP on the v3 model, using **SHAP 0.52.0** — regenerate with `python benchmark.py` (writes [docs/benchmark_results.json](docs/benchmark_results.json)).
 
 ![SHAP strategy comparison](docs/shap_strategy_comparison.png)
 
 `reduced_tree` (sub-sampled background) is the sweet spot — ~18× faster than exact (3.8 ms vs 67.6 ms) at ~0.017 MAE. `feature_sampled` gives no latency win, and `kernel` has the highest error; `async_posthoc` removes SHAP from the hot path entirely at the cost of an in-response explanation.
 
-## Services (roadmap)
+## Services
 
-Each service is a standalone FastAPI app. They are wired together only over HTTP / Kafka; no shared Python package.
+Each service is a standalone FastAPI app with its own virtualenv and pinned `requirements.txt`. They are wired together only over HTTP / Kafka — no shared Python package.
 
-| Week | Service | Responsibility |
-|------|---------|---------------|
-| 2 | [services/inference/](services/inference/) | Load `txwatch_v*.onnx`, run scoring, attach SHAP top-k contributions |
-| 3 | [services/feature/](services/feature/) | Redis-backed velocity windows (count / amount over rolling windows) |
-| 3 | [services/decision/](services/decision/) | Combine model score + rules into `allow` / `review` / `block` |
-| 3 | [services/gateway/](services/gateway/) | Public HTTP entrypoint, idempotency key handling, request fan-out |
-| 4 | [services/audit/](services/audit/) | Consume decision events from Kafka, persist to PostgreSQL |
+| Service | Status | Responsibility |
+|---------|--------|---------------|
+| [services/inference/](services/inference/) | implemented | Load `txwatch_v3.onnx`, score, attach SHAP top-k contributions |
+| [services/feature/](services/feature/) | implemented | Assemble the 39-feature v3 vector, Redis velocity windows, publish decisions to Kafka |
+| [services/audit/](services/audit/) | implemented | Consume decision events from Kafka, persist to PostgreSQL |
+| [services/decision/](services/decision/) | scaffolded | Combine model score + rules into `allow` / `review` / `block` |
+| [services/gateway/](services/gateway/) | scaffolded | Public HTTP entrypoint, idempotency key handling, request fan-out |
+
+Decision policy currently lives in the inference sidecar (the `THRESHOLD` / `FLAG_THRESHOLD` split); extracting it is what `services/decision/` is for.
+
+## Running the stack
+
+```zsh
+docker compose up -d            # Redis :6380, PostgreSQL :5433, Kafka :9092
+
+# Inference sidecar
+cd services/inference && python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && cp .env.example .env
+uvicorn main:app --port 8001
+
+# Feature service (separate shell)
+cd services/feature && python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && cp .env.example .env
+uvicorn main:app --port 8002
+
+# Audit consumer (separate shell)
+cd services/audit && python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && cp .env.example .env
+python main.py
+```
+
+Then drive it end to end with three real IEEE-CIS transactions:
+
+```zsh
+pip install -r requirements-demo.txt
+python demo_v3.py
+```
+
+Note that the ports above are non-default deliberately — Redis on 6380 and PostgreSQL on 5433 — so the stack does not collide with local installs.
 
 ## Development
 
-Python 3.13. Each service will carry its own `pyproject.toml` and virtualenv — deliberately no monorepo tooling until we have more than one service to share.
-
-Local dependencies (Redis, Kafka, PostgreSQL) will be brought up via [docker-compose.yml](docker-compose.yml) once the audit and feature services need them.
+**Python 3.13** throughout (see [.python-version](.python-version)), **SHAP 0.52.0** for all explainability work. Every dependency is pinned to an exact version in each service's `requirements.txt`; `scikit-learn` is held at 1.8.0 in both `ml/` and `services/inference/` because the v3 LightGBM pickle was written by that version.
