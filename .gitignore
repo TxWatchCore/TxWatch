@@ -17,8 +17,14 @@ ml/data/*
 
 # ── Models ───────────────────────────────────────────────────────────────────
 # The trained artifacts ARE the thesis deliverable and are deliberately tracked:
-# ml/models/*.onnx, *_lgbm.pkl, encoders_*.pkl, background_*.npy,
-# feature_order_*.txt. Do not add an ignore rule for them.
+# ml/models/*.onnx, *_lgbm.pkl, encoders_*.pkl, feature_order_*.txt.
+# Do not add an ignore rule for those.
+#
+# The SHAP background sets are the exception. They are samples of real IEEE-CIS
+# rows — redistributing them is redistributing the dataset, which Kaggle's
+# competition rules prohibit. Regenerate deterministically instead:
+#   python ml/training/make_background.py
+ml/models/background*.npy
 
 # ── Environment ──────────────────────────────────────────────────────────────
 .env

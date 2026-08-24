@@ -28,7 +28,17 @@ txwatch/
 
 **Dataset:** IEEE-CIS Fraud Detection ([Kaggle competition](https://www.kaggle.com/competitions/ieee-fraud-detection/data)) — 590,540 transactions, 3.5% fraud base rate.
 
-> The raw data is **not** in this repository and cannot be. Kaggle's competition rules prohibit redistributing it, so `ml/data/` is gitignored and you must download the CSVs yourself from the link above. The trained artifacts in [ml/models/](ml/models/) are derived work and *are* tracked, so the services run without the dataset — only retraining needs it.
+> The raw data is **not** in this repository and cannot be. Kaggle's competition rules prohibit redistributing it, so `ml/data/` is gitignored and you must download the CSVs yourself from the link above.
+>
+> The trained artifacts in [ml/models/](ml/models/) are derived work and *are* tracked. Precisely what that buys you:
+>
+> - **ONNX scoring runs from the tracked artifacts alone** — no dataset needed.
+> - **SHAP explanations additionally need the background reference set**, which is a sample of 1,000 real training rows and therefore cannot be committed either. Download the CSVs, then regenerate it in one command:
+>   ```zsh
+>   python ml/training/make_background.py     # writes ml/models/background_v3.npy
+>   ```
+>   The draw is seeded (`random_state=42`, same stratified split as training), so the regenerated file is byte-identical to the one the benchmark below was measured on.
+> - **Retraining** needs the dataset, naturally.
 
 **Algorithm:** LightGBM classifier, `scale_pos_weight` set to the negative/positive ratio to handle class imbalance. Exported to ONNX via `onnxmltools` so the inference service can run without Python.
 
@@ -86,6 +96,12 @@ Each service is a standalone FastAPI app with its own virtualenv and pinned `req
 Decision policy currently lives in the inference sidecar (the `THRESHOLD` / `FLAG_THRESHOLD` split); extracting it is what `services/decision/` is for.
 
 ## Running the stack
+
+**Prerequisite:** the inference sidecar loads the SHAP background set at startup and will not boot without it. It is not in the repo (see the dataset note above), so regenerate it once after downloading the CSVs:
+
+```zsh
+python ml/training/make_background.py     # writes ml/models/background_v3.npy
+```
 
 ```zsh
 docker compose up -d            # Redis :6380, PostgreSQL :5433, Kafka :9092

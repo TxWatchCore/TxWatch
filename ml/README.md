@@ -2,7 +2,14 @@
 
 This directory contains all model training and evaluation code.
 The services consume the deployed artifact: `models/txwatch_v3.onnx` (plus
-`txwatch_v3_lgbm.pkl` for SHAP, `encoders_v3.pkl`, and `background_v3.npy`).
+`txwatch_v3_lgbm.pkl` for SHAP and `encoders_v3.pkl`) — all tracked here.
+
+`models/background_v3.npy` is the one artifact NOT tracked: it is a sample of
+1,000 real IEEE-CIS training rows, so committing it would redistribute the
+dataset. Regenerate it after downloading the data:
+
+    python training/make_background.py           # byte-identical, seeded
+    python training/make_background.py --verify  # confirm an existing copy matches
 
 ## Dataset
 IEEE-CIS Fraud Detection (Kaggle)
