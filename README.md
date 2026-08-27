@@ -1,5 +1,7 @@
 # TxWatch
 
+[![CI](https://github.com/TxWatchCore/txwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/TxWatchCore/txwatch/actions/workflows/ci.yml)
+
 Real-time card-transaction fraud detection. Trains a gradient-boosted model on the IEEE-CIS Fraud Detection dataset, exports it to ONNX, and (once the service layer is built) exposes scoring, feature lookup, and audit trail over HTTP.
 
 **Status:** ML pipeline working end-to-end. The inference, feature, and audit services are implemented and serve the **v3** model over HTTP/Kafka; the gateway and decision services remain scaffolded.
@@ -9,16 +11,19 @@ Real-time card-transaction fraud detection. Trains a gradient-boosted model on t
 ```
 txwatch/
 ├── ml/                     # training pipeline (working)
-│   ├── training/           # train / evaluate scripts
+│   ├── training/           # train / evaluate / make_background scripts
 │   ├── data/               # raw CSVs — gitignored, download separately
 │   ├── models/             # trained ONNX + LightGBM + encoder artifacts (tracked)
 │   └── notebooks/          # feature exploration
 ├── services/
 │   ├── inference/          # implemented — ONNX scoring + SHAP explainability
+│   │   └── tests/          # decision policy, SHAP contract, artifact consistency
 │   ├── feature/            # implemented — v3 feature assembly, Redis velocity
+│   │   └── tests/          # encoding, sentinel, vector order, velocity windows
 │   ├── audit/              # implemented — Kafka consumer → PostgreSQL trail
 │   ├── decision/           # scaffolded — threshold policy → allow/review/block
 │   └── gateway/            # scaffolded — public entrypoint, idempotency
+├── .github/workflows/      # CI: lint, tests, dataset guard, compose smoke test
 ├── docs/                   # diagrams, SHAP benchmark results, adr/
 ├── demo_v3.py              # end-to-end walkthrough against a running stack
 └── docker-compose.yml      # Redis, PostgreSQL, Kafka, Zookeeper
@@ -77,6 +82,8 @@ macOS note: LightGBM's wheel dynamically loads OpenMP. If `import lightgbm` fail
 
 The inference service can attach SHAP top-k contributions to every decision. [services/inference/benchmark.py](services/inference/benchmark.py) measures the seven strategies against exact TreeSHAP on the v3 model, using **SHAP 0.52.0** — regenerate with `python benchmark.py` (writes [docs/benchmark_results.json](docs/benchmark_results.json)).
 
+Every run records its own provenance under a `metadata` key alongside the numbers, so a result can be traced to the code that produced it: git commit (plus a `dirty` flag when the tree had uncommitted changes), library versions, hardware and load average, the full configuration, and SHA-256 hashes of every artifact consumed. The background sub-sample is seeded, so `reduced_tree_*`, `feature_sampled` and `kernel` are reproducible run to run — they were not before, which made their reported MAE unrepeatable.
+
 ![SHAP strategy comparison](docs/shap_strategy_comparison.png)
 
 `reduced_tree` (sub-sampled background) is the sweet spot — ~18× faster than exact (3.8 ms vs 67.6 ms) at ~0.017 MAE. `feature_sampled` gives no latency win, and `kernel` has the highest error; `async_posthoc` removes SHAP from the hot path entirely at the cost of an in-response explanation.
@@ -130,6 +137,35 @@ python demo_v3.py
 ```
 
 Note that the ports above are non-default deliberately — Redis on 6380 and PostgreSQL on 5433 — so the stack does not collide with local installs.
+
+## Tests
+
+137 unit tests across the two services with implemented logic — 136 passing plus one strict `xfail` documenting a known gap (see below). Each service has its own suite and virtualenv; there is no shared test environment, matching how the services are deployed.
+
+```zsh
+cd services/inference && pip install -r requirements-dev.txt && pytest    # 84 tests
+cd services/feature   && pip install -r requirements-dev.txt && pytest    # 53 tests
+```
+
+Neither suite needs the IEEE-CIS dataset or the SHAP background set, so both run on a fresh clone.
+
+| Area | What is pinned |
+|------|----------------|
+| [Decision policy](services/inference/tests/test_decision_policy.py) | Both tier boundaries at exactly 0.50 and 0.90, inclusive at the lower edge of the higher tier; monotonicity across the range |
+| [SHAP contract](services/inference/tests/test_shap_strategies.py) | All seven strategies return 39 finite attributions plus a timing figure; `async_posthoc`'s zeros are deliberate; registry matches what the benchmark measures |
+| [Artifact consistency](services/inference/tests/test_artifacts.py) | ONNX width, LightGBM feature order and the manifest agree; the ONNX export scores identically to the pickle it came from |
+| [Reason codes](services/inference/tests/test_explanation.py) | Ranking by absolute contribution, direction signs, zero-contribution exclusion, top-k |
+| [Encoding](services/feature/tests/test_encoding.py) | Unseen and absent categoricals fall back to `unknown`; the −999 sentinel; explicit zeros survive |
+| [Feature vector](services/feature/tests/test_feature_vector.py) | Length and order against `feature_order_v3.txt`; changing one field moves exactly one slot |
+| [Velocity windows](services/feature/tests/test_velocity.py) | Eviction at exactly one window's age, read-side exclusion without a write, per-user isolation, TTLs, graceful degradation |
+
+**Known gap, deliberately visible:** `ProductCD` has no `unknown` class, because it had zero nulls in training and the vocabulary is built from observed values. An unrecognised product code is therefore encoded as `C` (index 0) rather than as unknown. `test_artifacts.py` carries a strict `xfail` for the contract and `test_encoding.py` pins the actual behaviour, so the gap is documented rather than silently passing. Closing it needs a retrain, which would shift the published metrics.
+
+### Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on every push: ruff lint, both test suites on Python 3.13, and a compose-based smoke test that drives a transaction through feature → inference → Kafka → audit → PostgreSQL. The smoke test generates a synthetic background matrix, since the real one is not in the repo.
+
+A dedicated **dataset guard** job fails the build if any `.csv`/`.parquet`/`.zip` or `background*.npy` is ever committed. It exists because checking file extensions alone once missed exactly that: the background sets were `.npy` files holding 1,000 verbatim IEEE-CIS rows each.
 
 ## Development
 

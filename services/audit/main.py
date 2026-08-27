@@ -1,6 +1,5 @@
 import os
 import json
-import time
 import psycopg
 from kafka import KafkaConsumer
 from dotenv import load_dotenv
@@ -121,7 +120,7 @@ def main():
     )
     print(f"Subscribed to topic: {KAFKA_TOPIC}")
 
-    print(f"Connecting to PostgreSQL...")
+    print("Connecting to PostgreSQL...")
     conn = get_connection()
     setup_schema(conn)
     print("Audit service ready. Consuming events...")

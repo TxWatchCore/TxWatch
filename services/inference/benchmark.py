@@ -10,16 +10,22 @@ using the same v3 artifacts and 39-feature contract the services use.
 
 Writes ../../docs/benchmark_results.json and ../../docs/exact_shap_cache.json.
 """
+import hashlib
 import json
+import os
+import platform
+import subprocess
+import sys
 import time
 import pickle
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import onnxruntime as rt
 
-from shap_strategies import load_strategy
+from shap_strategies import SUBSAMPLE_SEED, load_strategy
 
 # ── Config ────────────────────────────────────────────────────────────────────
 MODELS_DIR = Path("../../ml/models")
@@ -86,6 +92,115 @@ def compute_mae(a: dict, b: dict) -> float:
     return float(np.mean([abs(float(a[k]) - float(b.get(k, 0.0))) for k in a]))
 
 
+# ── Provenance ────────────────────────────────────────────────────────────────
+def _sh(*cmd) -> str | None:
+    """Run a command, returning stripped stdout or None if it fails."""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=True)
+        return out.stdout.strip() or None
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def _sha256(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _library_versions() -> dict:
+    import importlib
+
+    names = ["numpy", "pandas", "shap", "lightgbm", "onnxruntime", "sklearn", "scipy"]
+    versions = {}
+    for name in names:
+        try:
+            versions[name] = importlib.import_module(name).__version__
+        except Exception:
+            versions[name] = None
+    versions["scikit-learn"] = versions.pop("sklearn")
+    return versions
+
+
+def _total_ram_gb() -> float | None:
+    try:
+        return round(
+            os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3, 2
+        )
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def collect_metadata() -> dict:
+    """Everything needed to trace a result back to the code that produced it.
+
+    A latency benchmark is only meaningful alongside the machine, library
+    versions, and configuration it ran under — otherwise the numbers cannot be
+    compared to anything, including a rerun on the same machine.
+    """
+    dirty = _sh("git", "status", "--porcelain")
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "git": {
+            "commit": _sh("git", "rev-parse", "HEAD"),
+            "commit_short": _sh("git", "rev-parse", "--short", "HEAD"),
+            "branch": _sh("git", "rev-parse", "--abbrev-ref", "HEAD"),
+            "describe": _sh("git", "describe", "--tags", "--always", "--dirty"),
+            # True means the tree had uncommitted changes: the results are NOT
+            # attributable to the commit above alone.
+            "dirty": bool(dirty),
+        },
+        "runtime": {
+            "python": platform.python_version(),
+            "implementation": platform.python_implementation(),
+            "executable": sys.executable,
+        },
+        "libraries": _library_versions(),
+        "hardware": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "processor": platform.processor() or None,
+            "cpu_count_logical": os.cpu_count(),
+            "total_ram_gb": _total_ram_gb(),
+            # Latency is sensitive to contention; a high load average here means
+            # the timings were taken on a busy machine.
+            "load_average_at_start": (
+                [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else None
+            ),
+        },
+        "configuration": {
+            "model_version": "v3",
+            "n_features": len(FEATURES),
+            "n_samples": N_SAMPLES,
+            "kernel_n_samples": KERNEL_SAMPLES,
+            "strategies": list(STRATEGIES),
+            "background_subsample_seed": SUBSAMPLE_SEED,
+            "background_shape": list(background.shape),
+        },
+        "artifact_sha256": {
+            "txwatch_v3.onnx": _sha256(MODELS_DIR / "txwatch_v3.onnx"),
+            "txwatch_v3_lgbm.pkl": _sha256(MODELS_DIR / "txwatch_v3_lgbm.pkl"),
+            "encoders_v3.pkl": _sha256(MODELS_DIR / "encoders_v3.pkl"),
+            # Not tracked in git (contains real IEEE-CIS rows); the hash proves a
+            # regenerated copy is identical to the one measured here.
+            "background_v3.npy": _sha256(MODELS_DIR / "background_v3.npy"),
+        },
+    }
+
+
+METADATA = collect_metadata()
+print(f"\nProvenance: commit {METADATA['git']['commit_short']}"
+      f"{' (DIRTY TREE)' if METADATA['git']['dirty'] else ''}, "
+      f"python {METADATA['runtime']['python']}, "
+      f"shap {METADATA['libraries']['shap']}, "
+      f"{METADATA['hardware']['machine']} / {METADATA['hardware']['cpu_count_logical']} cpus")
+
+
 # ── Run every strategy ────────────────────────────────────────────────────────
 DOCS_DIR.mkdir(exist_ok=True)
 results = {}
@@ -133,8 +248,10 @@ for strategy in STRATEGIES:
         "p99_shap_ms": round(float(np.percentile(shp, 99)), 3),
         "mean_mae": round(float(np.mean(maes)), 6) if maes else None,
     }
+    # Rewritten after each strategy so a long run leaves usable partial output.
+    # Metadata rides alongside so no result is ever separated from its provenance.
     with open(DOCS_DIR / "benchmark_results.json", "w") as f:
-        json.dump(results, f, indent=2)
+        json.dump({"metadata": METADATA, "results": results}, f, indent=2)
     r = results[strategy]
     print(f"  p50={r['p50_total_ms']}ms p95={r['p95_total_ms']}ms "
           f"shap_p50={r['p50_shap_ms']}ms MAE={r['mean_mae']}")

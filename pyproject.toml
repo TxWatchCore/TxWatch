@@ -1,0 +1,22 @@
+# Tooling configuration only. This is deliberately NOT a package definition —
+# the services stay independent, each with its own virtualenv and pinned
+# requirements.txt, as described in README.md.
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+extend-exclude = [
+    ".venv",
+    "ml/notebooks",   # exploratory notebooks are not held to service standards
+]
+
+[tool.ruff.lint]
+# Ruff's default correctness set (pycodestyle errors + pyflakes) plus warnings.
+# Deliberately excludes stylistic families (pyupgrade, isort) so the gate flags
+# defects rather than churning working code. Widen once the suite is established.
+select = ["E4", "E7", "E9", "F", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests import the flat service modules via a sys.path insert in conftest.py,
+# which ruff cannot resolve as first-party.
+"**/tests/*" = ["E402"]

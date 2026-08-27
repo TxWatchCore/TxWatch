@@ -3,7 +3,6 @@ import json
 import time
 import pickle
 import httpx
-import numpy as np
 import redis.asyncio as aioredis
 
 from fastapi import FastAPI, HTTPException
@@ -132,6 +131,8 @@ class TransactionRequest(BaseModel):
     d15: Optional[float] = None
 
 class DecisionResponse(BaseModel):
+    model_config = {"protected_namespaces": ()}  # model_version is a domain field
+
     transaction_id: str
     risk_score: float
     decision: str

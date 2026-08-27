@@ -102,7 +102,7 @@ crossover_threshold = thresholds[crossover_idx]
 crossover_precision = precision[crossover_idx]
 crossover_recall = recall[crossover_idx]
 
-print(f"\nCrossover point:")
+print("\nCrossover point:")
 print(f"  Threshold: {crossover_threshold:.4f}")
 print(f"  Precision: {crossover_precision:.4f}")
 print(f"  Recall:    {crossover_recall:.4f}")

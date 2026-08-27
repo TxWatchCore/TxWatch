@@ -1,0 +1,4 @@
+# Test dependencies for the inference sidecar — Python 3.13
+# Install alongside requirements.txt: pip install -r requirements.txt -r requirements-dev.txt
+-r requirements.txt
+pytest==9.1.1

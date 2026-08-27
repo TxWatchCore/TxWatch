@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  # ── Lint ────────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install ruff
+        run: pip install ruff==0.16.4
+      - name: Check
+        run: ruff check --output-format=github .
+
+  # ── Dataset licensing guard ─────────────────────────────────────────────────
+  # The IEEE-CIS data is not redistributable under Kaggle's competition rules.
+  # Checking file extensions is not enough: the SHAP background sets were .npy
+  # files holding 1,000 verbatim dataset rows each and passed every extension
+  # check until they were found by inspection. This job fails on either.
+  license-guard:
+    name: No dataset in repo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No raw dataset files tracked
+        run: |
+          if git ls-files | grep -iE '\.(csv|parquet|zip|tsv)$'; then
+            echo "::error::Dataset-shaped files are tracked. IEEE-CIS data must never be committed."
+            exit 1
+          fi
+          echo "OK: no csv/parquet/zip/tsv tracked"
+
+      - name: No SHAP background sets tracked
+        run: |
+          if git ls-files | grep -E 'background.*\.npy$'; then
+            echo "::error::background*.npy contains real IEEE-CIS rows. Regenerate with ml/training/make_background.py instead of committing it."
+            exit 1
+          fi
+          echo "OK: no background sets tracked"
+
+      - name: Flag any newly tracked .npy for review
+        run: |
+          npys=$(git ls-files | grep -E '\.npy$' || true)
+          if [ -n "$npys" ]; then
+            echo "::error::Tracked .npy files found. Verify they contain no dataset rows:"
+            echo "$npys"
+            exit 1
+          fi
+          echo "OK: no .npy tracked"
+
+  # ── Unit tests ──────────────────────────────────────────────────────────────
+  # One job per service: they have independent, separately pinned virtualenvs by
+  # design, so they are never installed into a shared environment.
+  test:
+    name: Test (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [inference, feature]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: services/${{ matrix.service }}/requirements-dev.txt
+
+      - name: Install
+        working-directory: services/${{ matrix.service }}
+        run: pip install -r requirements-dev.txt
+
+      - name: Test
+        working-directory: services/${{ matrix.service }}
+        run: pytest -v --tb=short
+
+  # ── End-to-end smoke test ───────────────────────────────────────────────────
+  # Brings up the real dependencies via docker compose and drives a transaction
+  # through feature -> inference -> Kafka -> audit -> PostgreSQL.
+  smoke:
+    name: Compose smoke test
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Start Redis, PostgreSQL, Kafka
+        run: docker compose up -d
+
+      - name: Generate a synthetic SHAP background
+        # The real background_v3.npy is not in the repo (it holds dataset rows).
+        # SHAP values from this stand-in are meaningless; the smoke test only
+        # checks that the pipeline wires up and returns a well-formed decision.
+        run: |
+          python -m pip install "numpy==2.4.6"
+          python - <<'PY'
+          import numpy as np
+          n = len([l for l in open("ml/models/feature_order_v3.txt") if l.strip()])
+          rng = np.random.RandomState(0)
+          np.save("ml/models/background_v3.npy", rng.rand(100, n).astype(np.float32))
+          print(f"synthetic background written: (100, {n}) — NOT real data")
+          PY
+
+      - name: Install service dependencies
+        run: |
+          pip install -r services/inference/requirements.txt
+          pip install -r services/feature/requirements.txt
+          pip install -r services/audit/requirements.txt
+
+      - name: Wait for Kafka and PostgreSQL
+        run: |
+          for i in $(seq 1 60); do
+            if docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1; then
+              echo "Kafka ready after ${i}s"; break
+            fi
+            sleep 1
+          done
+          for i in $(seq 1 60); do
+            if docker compose exec -T postgres pg_isready -U txwatch >/dev/null 2>&1; then
+              echo "PostgreSQL ready after ${i}s"; break
+            fi
+            sleep 1
+          done
+
+      - name: Start inference sidecar
+        working-directory: services/inference
+        env:
+          SHAP_STRATEGY: reduced_tree_50
+        run: |
+          nohup uvicorn main:app --host 127.0.0.1 --port 8001 > /tmp/inference.log 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8001/ready >/dev/null; then
+              echo "inference ready after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::inference sidecar failed to become ready"
+          cat /tmp/inference.log
+          exit 1
+
+      - name: Start feature service
+        working-directory: services/feature
+        run: |
+          nohup uvicorn main:app --host 127.0.0.1 --port 8002 > /tmp/feature.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8002/ready >/dev/null; then
+              echo "feature ready after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::feature service failed to become ready"
+          cat /tmp/feature.log
+          exit 1
+
+      - name: Start audit consumer
+        working-directory: services/audit
+        run: |
+          nohup python main.py > /tmp/audit.log 2>&1 &
+          sleep 10
+          cat /tmp/audit.log
+
+      - name: Direct sidecar check
+        working-directory: services/inference
+        run: python scripts/live_check.py --url http://127.0.0.1:8001/infer
+
+      - name: Score a transaction end to end
+        run: |
+          python - <<'PY'
+          import json, sys, urllib.request
+
+          payload = {
+              "transaction_id": "ci_smoke_001", "user_id": "ci_user_01",
+              "transaction_dt": 86400.0, "amount": 149.95, "product_cd": "W",
+              "card1": 13926.0, "card2": 321.0, "card3": 150.0, "card4": "visa",
+              "card5": 226.0, "card6": "debit", "addr1": 315.0, "addr2": 87.0,
+              "dist1": 19.0, "dist2": -999.0,
+              "p_emaildomain": "gmail.com", "r_emaildomain": "unknown",
+              "m1": "T", "m4": "M0", "d1": 14.0, "d15": 14.0,
+          }
+          req = urllib.request.Request(
+              "http://127.0.0.1:8002/score",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          body = json.loads(urllib.request.urlopen(req, timeout=60).read())
+          print(json.dumps(body, indent=2))
+
+          assert body["transaction_id"] == "ci_smoke_001", body
+          assert body["decision"] in {"APPROVE", "FLAG", "BLOCK"}, body
+          assert 0.0 <= body["risk_score"] <= 1.0, body
+          assert body["model_version"] == "v3", body
+          print(f"\nOK: {body['decision']} at {body['risk_score']:.4f}")
+          PY
+
+      - name: Verify the decision reached PostgreSQL
+        run: |
+          for i in $(seq 1 30); do
+            count=$(docker compose exec -T postgres psql -U txwatch -d txwatch -tAc \
+              "SELECT COUNT(*) FROM decisions WHERE transaction_id = 'ci_smoke_001';" 2>/dev/null || echo 0)
+            if [ "$count" = "1" ]; then
+              echo "OK: audit trail persisted the decision"
+              docker compose exec -T postgres psql -U txwatch -d txwatch -c \
+                "SELECT transaction_id, decision, risk_score, model_version FROM decisions WHERE transaction_id = 'ci_smoke_001';"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::decision never reached PostgreSQL"
+          cat /tmp/audit.log
+          exit 1
+
+      - name: Service logs
+        if: always()
+        run: |
+          for f in inference feature audit; do
+            echo "───────── $f ─────────"
+            tail -50 "/tmp/$f.log" 2>/dev/null || echo "(no log)"
+          done
+          docker compose logs --tail=40
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

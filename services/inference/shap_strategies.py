@@ -1,11 +1,10 @@
 import time
 import numpy as np
 import shap
-from typing import Optional
 
 class SHAPStrategyBase:
     """Base class for all SHAP strategies."""
-    
+
     def compute(self, features: np.ndarray) -> tuple[dict, float]:
         """
         Returns:
@@ -17,7 +16,7 @@ class SHAPStrategyBase:
 
 class ExactTreeSHAP(SHAPStrategyBase):
     """Exact TreeSHAP with full background dataset (ground truth)."""
-    
+
     def __init__(self, model, background_data: np.ndarray):
         print(f"Initialising ExactTreeSHAP with {len(background_data)} background samples...")
         self.explainer = shap.TreeExplainer(
@@ -40,9 +39,13 @@ class ExactTreeSHAP(SHAPStrategyBase):
 class ReducedBackgroundTreeSHAP(SHAPStrategyBase):
     """TreeSHAP with sub-sampled background dataset."""
 
-    def __init__(self, model, background_data: np.ndarray, n_background: int):
+    def __init__(self, model, background_data: np.ndarray, n_background: int, seed: int = 42):
         print(f"Initialising ReducedBackgroundTreeSHAP with {n_background} background samples...")
-        indices = np.random.choice(len(background_data), size=n_background, replace=False)
+        # Seeded: the sub-sample determines the reported MAE, so an unseeded draw
+        # would make the published benchmark irreproducible run to run.
+        indices = np.random.RandomState(seed).choice(
+            len(background_data), size=n_background, replace=False
+        )
         reduced_background = background_data[indices]
         self.explainer = shap.TreeExplainer(
             model,
@@ -97,16 +100,29 @@ class FeatureSampledSHAP(SHAPStrategyBase):
 class KernelSHAP(SHAPStrategyBase):
     """Model-agnostic KernelSHAP — slowest but framework-independent."""
 
-    def __init__(self, predict_fn, background_data: np.ndarray, n_background: int = 50):
+    def __init__(self, predict_fn, background_data: np.ndarray, n_background: int = 50,
+                 seed: int = 42):
         print(f"Initialising KernelSHAP with {n_background} background samples...")
-        indices = np.random.choice(len(background_data), size=n_background, replace=False)
+        indices = np.random.RandomState(seed).choice(
+            len(background_data), size=n_background, replace=False
+        )
         reduced_background = background_data[indices]
+        self.seed = seed
         self.explainer = shap.KernelExplainer(predict_fn, reduced_background)
         print("KernelSHAP ready.")
 
     def compute(self, features: np.ndarray) -> tuple[dict, float]:
         start = time.perf_counter()
-        shap_values = self.explainer.shap_values(features, nsamples=100, silent=True)
+        # KernelExplainer draws its coalition sample from numpy's GLOBAL RNG, so
+        # seeding the background alone leaves results irreproducible. Seed around
+        # the call and restore the previous state, so the benchmark is repeatable
+        # without the strategy silently reseeding the process it runs inside.
+        rng_state = np.random.get_state()
+        np.random.seed(self.seed)
+        try:
+            shap_values = self.explainer.shap_values(features, nsamples=100, silent=True)
+        finally:
+            np.random.set_state(rng_state)
         ms = (time.perf_counter() - start) * 1000
 
         # KernelSHAP returns a list [class_0_shap, class_1_shap] or single array
@@ -148,15 +164,23 @@ class AsyncPostHocSHAP(SHAPStrategyBase):
         return {str(i): float(v) for i, v in enumerate(fraud_shap)}
 
 
-def load_strategy(strategy_name: str, model, background_data: np.ndarray, predict_fn=None):
-    """Factory function — loads the configured SHAP strategy."""
+SUBSAMPLE_SEED = 42  # recorded in benchmark_results.json metadata
+
+
+def load_strategy(strategy_name: str, model, background_data: np.ndarray, predict_fn=None,
+                  seed: int = SUBSAMPLE_SEED):
+    """Factory function — loads the configured SHAP strategy.
+
+    `seed` fixes the background sub-sample for the strategies that draw one
+    (reduced_tree_*, kernel), so their reported latency/MAE is reproducible.
+    """
     strategies = {
         "exact_tree": lambda: ExactTreeSHAP(model, background_data),
-        "reduced_tree_50": lambda: ReducedBackgroundTreeSHAP(model, background_data, 50),
-        "reduced_tree_100": lambda: ReducedBackgroundTreeSHAP(model, background_data, 100),
-        "reduced_tree_200": lambda: ReducedBackgroundTreeSHAP(model, background_data, 200),
+        "reduced_tree_50": lambda: ReducedBackgroundTreeSHAP(model, background_data, 50, seed=seed),
+        "reduced_tree_100": lambda: ReducedBackgroundTreeSHAP(model, background_data, 100, seed=seed),
+        "reduced_tree_200": lambda: ReducedBackgroundTreeSHAP(model, background_data, 200, seed=seed),
         "feature_sampled": lambda: FeatureSampledSHAP(model, background_data),
-        "kernel": lambda: KernelSHAP(predict_fn, background_data),
+        "kernel": lambda: KernelSHAP(predict_fn, background_data, seed=seed),
         "async_posthoc": lambda: AsyncPostHocSHAP(model, background_data),
     }
 

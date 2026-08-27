@@ -9,7 +9,6 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, precision_recall_curve, roc_auc_score
 from sklearn.metrics import precision_score, recall_score
 from sklearn.preprocessing import LabelEncoder
-from sklearn.metrics import f1_score
 
 from onnxmltools import convert_lightgbm
 from onnxmltools.convert.common.data_types import FloatTensorType
@@ -93,7 +92,7 @@ crossover_threshold = thresholds[crossover_idx]
 crossover_precision = precision[crossover_idx]
 crossover_recall = recall[crossover_idx]
 
-print(f"\nCrossover point:")
+print("\nCrossover point:")
 print(f"  Threshold: {crossover_threshold:.4f}")
 print(f"  Precision: {crossover_precision:.4f}")
 print(f"  Recall:    {crossover_recall:.4f}")
@@ -149,7 +148,6 @@ print("Encoders saved to ml/models/encoders_v2.pkl")
 # print(f"Precision: {precision[best_idx]:.4f}")
 # print(f"Recall: {recall[best_idx]:.4f}")
 
-import pickle
 with open("../models/txwatch_v2_lgbm.pkl", "wb") as f:
     pickle.dump(model, f)
 print("LightGBM model saved to ml/models/txwatch_v2_lgbm.pkl")

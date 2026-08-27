@@ -4,7 +4,10 @@ import numpy as np
 import onnxruntime as rt
 
 import pickle
-import lightgbm as lgb
+# Imported for its side effect: txwatch_v3_lgbm.pkl unpickles into an
+# LGBMClassifier, so a missing lightgbm must fail here with a clear ImportError
+# rather than deep inside pickle.load at startup.
+import lightgbm as lgb  # noqa: F401
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from pydantic import BaseModel
@@ -38,6 +41,20 @@ model_input_name: Optional[str] = None
 lgbm_model = None
 shap_strategy = None
 feature_names: list[str] = []
+
+
+def classify(risk_score: float, block_at: float = THRESHOLD, flag_at: float = FLAG_THRESHOLD) -> str:
+    """Map a risk score to a decision tier.
+
+    Boundaries are inclusive at the lower edge of each tier: a score of exactly
+    `block_at` BLOCKs, and exactly `flag_at` FLAGs. Defaults bind the configured
+    thresholds at import time, so classify(score) matches the serving policy.
+    """
+    if risk_score >= block_at:
+        return "BLOCK"
+    if risk_score >= flag_at:
+        return "FLAG"
+    return "APPROVE"
 
 
 def build_explanation(shap_values: Optional[dict], top_k: int = TOP_FACTORS) -> Optional[dict]:
@@ -166,12 +183,7 @@ async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
     inference_ms = (time.perf_counter() - infer_start) * 1000
 
     # ── Decision ─────────────────────────────────────────────────────────────
-    if risk_score >= THRESHOLD:
-        decision = "BLOCK"
-    elif risk_score >= FLAG_THRESHOLD:
-        decision = "FLAG"
-    else:
-        decision = "APPROVE"
+    decision = classify(risk_score)
 
     # ── SHAP ─────────────────────────────────────────────────────────────────
     shap_values, shap_ms = shap_strategy.compute(features)

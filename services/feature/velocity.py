@@ -12,11 +12,11 @@ VELOCITY_WINDOWS = {
 class VelocityStore:
     """
     Sliding window velocity counters using Redis sorted sets.
-    
+
     Each user has sorted sets keyed by:
       velocity:{user_id}:count:{window}   — transaction counts
       velocity:{user_id}:amount:{window}  — transaction amounts
-    
+
     Scores are Unix timestamps. Members are transaction IDs.
     """
 
