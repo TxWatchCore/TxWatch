@@ -1,0 +1,9 @@
+# Dependencies for the SHAP benchmark harness and its analysis script —
+# Python 3.13. Install alongside requirements.txt:
+#     pip install -r requirements.txt -r requirements-bench.txt
+#
+# Deliberately separate from requirements.txt: benchmark.py and
+# analyze_benchmark.py are offline experiment tooling, and pyarrow (~40 MB) has
+# no business in the sidecar's runtime image.
+-r requirements.txt
+pyarrow==22.0.0

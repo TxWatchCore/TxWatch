@@ -26,6 +26,14 @@ ml/data/*
 #   python ml/training/make_background.py
 ml/models/background*.npy
 
+# ── Benchmark runs ───────────────────────────────────────────────────────────
+# One directory per benchmark.py run: a raw per-transaction Parquet file plus its
+# manifest. These are local measurement logs and accumulate quickly, so they are
+# ignored wholesale. To publish the provenance of a specific run, add its
+# manifest deliberately: git add -f docs/benchmark_runs/<run_id>/manifest.json
+# (the .parquet holds per-transaction model outputs and stays out of the repo).
+docs/benchmark_runs/
+
 # ── Environment ──────────────────────────────────────────────────────────────
 .env
 .env.local

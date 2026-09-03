@@ -17,7 +17,7 @@ txwatch/
 │   └── notebooks/          # feature exploration
 ├── services/
 │   ├── inference/          # implemented — ONNX scoring + SHAP explainability
-│   │   └── tests/          # decision policy, SHAP contract, artifact consistency
+│   │   └── tests/          # decision policy, SHAP contract, artifacts, benchmark output
 │   ├── feature/            # implemented — v3 feature assembly, Redis velocity
 │   │   └── tests/          # encoding, sentinel, vector order, velocity windows
 │   ├── audit/              # implemented — Kafka consumer → PostgreSQL trail
@@ -25,6 +25,7 @@ txwatch/
 │   └── gateway/            # scaffolded — public entrypoint, idempotency
 ├── .github/workflows/      # CI: lint, tests, dataset guard, compose smoke test
 ├── docs/                   # diagrams, SHAP benchmark results, adr/
+│   └── benchmark_runs/     # raw per-run records + manifests (gitignored)
 ├── demo_v3.py              # end-to-end walkthrough against a running stack
 └── docker-compose.yml      # Redis, PostgreSQL, Kafka, Zookeeper
 ```
@@ -80,9 +81,31 @@ macOS note: LightGBM's wheel dynamically loads OpenMP. If `import lightgbm` fail
 
 ### SHAP explainability benchmark
 
-The inference service can attach SHAP top-k contributions to every decision. [services/inference/benchmark.py](services/inference/benchmark.py) measures the seven strategies against exact TreeSHAP on the v3 model, using **SHAP 0.52.0** — regenerate with `python benchmark.py` (writes [docs/benchmark_results.json](docs/benchmark_results.json)).
+The inference service can attach SHAP top-k contributions to every decision. Seven strategies are compared against exact TreeSHAP on the v3 model, using **SHAP 0.52.0**, in two separate steps:
 
-Every run records its own provenance under a `metadata` key alongside the numbers, so a result can be traced to the code that produced it: git commit (plus a `dirty` flag when the tree had uncommitted changes), library versions, hardware and load average, the full configuration, and SHA-256 hashes of every artifact consumed. The background sub-sample is seeded, so `reduced_tree_*`, `feature_sampled` and `kernel` are reproducible run to run — they were not before, which made their reported MAE unrepeatable.
+```zsh
+cd services/inference
+pip install -r requirements.txt -r requirements-bench.txt
+
+python benchmark.py                  # measure and record: 5 reps × 100 transactions
+python analyze_benchmark.py          # load and check the newest run
+python analyze_benchmark.py --blocks # per-block timeline
+```
+
+[benchmark.py](services/inference/benchmark.py) **measures and records; it computes nothing.** Each timed transaction becomes one row in `records.parquet` — strategy, rep, position in the execution order, transaction id, monotonic start/end timestamps, latency, a warmup flag, the model score and the full SHAP vector — and every parameter that could move the numbers goes into `manifest.json` beside it: resolved strategy configs (read off the live objects, including the digest of the background rows each one actually drew), seeds, warmup count, execution order, dataset and artifact SHA-256 hashes, git commit with a `dirty` flag, library versions, hardware, load average and power state. A run lands in `docs/benchmark_runs/<run_id>/`.
+
+[analyze_benchmark.py](services/inference/analyze_benchmark.py) is the only place aggregates are allowed to appear, so a recorded run can be re-analysed — different percentiles, warmup cut differently, drift across the execution order — without re-measuring. It currently loads a run, cross-checks the raw file against its manifest, and reports the record inventory; the latency and MAE summaries move here next.
+
+Splitting it this way is what makes the numbers auditable: the harness cannot quietly bake in an averaging choice, and the raw file references transactions by `TransactionID` and stores only model outputs, so it is a log of the experiment rather than a copy of the un-redistributable IEEE-CIS rows.
+
+**The experimental design sits in the defaults**, so a run is comparable by default rather than only when invoked carefully:
+
+- **Fixed warmup, flagged not dropped.** 50 warmup transactions per strategy per rep, recorded as ordinary rows with `warmup=true`. The count does not shrink for strategies capped to fewer timed transactions (`kernel` runs 20), because warmup that varied per strategy would reintroduce the very difference in cache warming it exists to remove. The analysis step fails a run whose blocks do not each hold exactly the declared count — the exclusion is auditable rather than silent.
+- **Five reps, order shuffled per rep** by a seeded RNG (`--order-seed`, default 7, recorded along with the realised order for every rep). Without it, whichever strategy runs first absorbs every cold-start cost and whichever runs last absorbs any thermal drift, and neither effect can be told apart from the strategy itself.
+- **Per-block timestamps.** Every (rep, strategy) block records its wall-clock start, monotonic start/end, duration, load average at both boundaries, and a thermal sample — so a throttle that begins part way through a run is visible as the block where it appears, not as an unexplained slow tail.
+- **Measurement conditions are checked, not asserted.** Before timing anything the harness verifies the machine is on mains power, out of low-power mode, not throttling, and otherwise idle (1-minute load average ≤ 0.25 × logical CPUs), and records each observation next to the claim. A failed check aborts the run; `--allow-degraded` proceeds and records both the failure and the waiver, so the manifest can never quietly claim conditions the machine did not meet.
+
+The results below predate the split and were produced by the previous aggregate-in-harness version.
 
 ![SHAP strategy comparison](docs/shap_strategy_comparison.png)
 
@@ -140,10 +163,10 @@ Note that the ports above are non-default deliberately — Redis on 6380 and Pos
 
 ## Tests
 
-137 unit tests across the two services with implemented logic — 136 passing plus one strict `xfail` documenting a known gap (see below). Each service has its own suite and virtualenv; there is no shared test environment, matching how the services are deployed.
+174 unit tests across the two services with implemented logic — 173 passing plus one strict `xfail` documenting a known gap (see below). Each service has its own suite and virtualenv; there is no shared test environment, matching how the services are deployed.
 
 ```zsh
-cd services/inference && pip install -r requirements-dev.txt && pytest    # 84 tests
+cd services/inference && pip install -r requirements-dev.txt && pytest    # 121 tests
 cd services/feature   && pip install -r requirements-dev.txt && pytest    # 53 tests
 ```
 
@@ -155,6 +178,7 @@ Neither suite needs the IEEE-CIS dataset or the SHAP background set, so both run
 | [SHAP contract](services/inference/tests/test_shap_strategies.py) | All seven strategies return 39 finite attributions plus a timing figure; `async_posthoc`'s zeros are deliberate; registry matches what the benchmark measures |
 | [Artifact consistency](services/inference/tests/test_artifacts.py) | ONNX width, LightGBM feature order and the manifest agree; the ONNX export scores identically to the pickle it came from |
 | [Reason codes](services/inference/tests/test_explanation.py) | Ranking by absolute contribution, direction signs, zero-contribution exclusion, top-k |
+| [Benchmark output](services/inference/tests/test_benchmark_output.py) | The raw record schema carries every field an aggregate needs and no feature values; the design defaults (5 reps, 50 fixed warmup, seeded shuffle); warmup does not shrink with a strategy's transaction cap; each degraded machine condition is caught; the analysis script rejects a manifest that disagrees with its records or a block short of its declared warmup |
 | [Encoding](services/feature/tests/test_encoding.py) | Unseen and absent categoricals fall back to `unknown`; the −999 sentinel; explicit zeros survive |
 | [Feature vector](services/feature/tests/test_feature_vector.py) | Length and order against `feature_order_v3.txt`; changing one field moves exactly one slot |
 | [Velocity windows](services/feature/tests/test_velocity.py) | Eviction at exactly one window's age, read-side exclusion without a write, per-user isolation, TTLs, graceful degradation |

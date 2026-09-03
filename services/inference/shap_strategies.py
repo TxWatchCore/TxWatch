@@ -1,6 +1,18 @@
+import hashlib
 import time
 import numpy as np
 import shap
+
+
+def _indices_digest(indices: np.ndarray) -> str:
+    """SHA-256 of a drawn index array.
+
+    A seed only pins the sub-sample given the same pool and numpy version. The
+    digest of the indices actually drawn is what proves two runs explained
+    against the same background rows.
+    """
+    return hashlib.sha256(np.ascontiguousarray(indices, dtype=np.int64).tobytes()).hexdigest()
+
 
 class SHAPStrategyBase:
     """Base class for all SHAP strategies."""
@@ -13,15 +25,28 @@ class SHAPStrategyBase:
         """
         raise NotImplementedError
 
+    def config(self) -> dict:
+        """Resolved parameters of this instance, for a run manifest.
+
+        Read off the instance rather than restated by the caller, so a manifest
+        cannot claim a configuration the strategy did not actually run under.
+        """
+        return {"class": type(self).__name__, "params": dict(getattr(self, "_params", {}))}
+
 
 class ExactTreeSHAP(SHAPStrategyBase):
     """Exact TreeSHAP with full background dataset (ground truth)."""
 
-    def __init__(self, model, background_data: np.ndarray):
+    def __init__(self, model, background_data: np.ndarray, max_background_samples: int = 1000):
         print(f"Initialising ExactTreeSHAP with {len(background_data)} background samples...")
+        self._params = {
+            "background_pool_rows": int(len(background_data)),
+            "max_background_samples": int(max_background_samples),
+            "feature_perturbation": "interventional",
+        }
         self.explainer = shap.TreeExplainer(
             model,
-            data=shap.maskers.Independent(background_data, max_samples=1000),
+            data=shap.maskers.Independent(background_data, max_samples=max_background_samples),
             feature_perturbation="interventional"
         )
         print("ExactTreeSHAP ready.")
@@ -47,6 +72,13 @@ class ReducedBackgroundTreeSHAP(SHAPStrategyBase):
             len(background_data), size=n_background, replace=False
         )
         reduced_background = background_data[indices]
+        self._params = {
+            "n_background": int(n_background),
+            "seed": int(seed),
+            "background_pool_rows": int(len(background_data)),
+            "subsample_indices_sha256": _indices_digest(indices),
+            "feature_perturbation": "interventional",
+        }
         self.explainer = shap.TreeExplainer(
             model,
             data=shap.maskers.Independent(reduced_background, max_samples=n_background),
@@ -65,22 +97,33 @@ class ReducedBackgroundTreeSHAP(SHAPStrategyBase):
 class FeatureSampledSHAP(SHAPStrategyBase):
     """TreeSHAP computed only for top-k features by global importance."""
 
-    def __init__(self, model, background_data: np.ndarray, top_k: int = 20):
+    def __init__(self, model, background_data: np.ndarray, top_k: int = 20,
+                 importance_rows: int = 100, max_background_samples: int = 1000):
         print(f"Initialising FeatureSampledSHAP with top {top_k} features...")
         self.explainer = shap.TreeExplainer(
             model,
-            data=shap.maskers.Independent(background_data, max_samples=1000),
+            data=shap.maskers.Independent(background_data, max_samples=max_background_samples),
             feature_perturbation="interventional"
         )
         self.top_k = top_k
         self.n_features = background_data.shape[1]
 
         # Get global feature importance to identify top-k
-        sample = background_data[:100]
+        sample = background_data[:importance_rows]
         sample_shap = self.explainer.shap_values(sample)
         sample_fraud = sample_shap[1] if isinstance(sample_shap, list) else sample_shap
         mean_abs = np.abs(sample_fraud).mean(axis=0)
         self.top_indices = set(np.argsort(mean_abs)[-top_k:].tolist())
+        # Which features survive is a result of this init, not a knob — but it
+        # determines every attribution the strategy emits, so it is recorded.
+        self._params = {
+            "top_k": int(top_k),
+            "importance_rows": int(importance_rows),
+            "max_background_samples": int(max_background_samples),
+            "background_pool_rows": int(len(background_data)),
+            "top_indices": sorted(int(i) for i in self.top_indices),
+            "feature_perturbation": "interventional",
+        }
         print(f"FeatureSampledSHAP ready. Top {top_k} features identified.")
 
     def compute(self, features: np.ndarray) -> tuple[dict, float]:
@@ -101,13 +144,21 @@ class KernelSHAP(SHAPStrategyBase):
     """Model-agnostic KernelSHAP — slowest but framework-independent."""
 
     def __init__(self, predict_fn, background_data: np.ndarray, n_background: int = 50,
-                 seed: int = 42):
+                 seed: int = 42, nsamples: int = 100):
         print(f"Initialising KernelSHAP with {n_background} background samples...")
         indices = np.random.RandomState(seed).choice(
             len(background_data), size=n_background, replace=False
         )
         reduced_background = background_data[indices]
         self.seed = seed
+        self.nsamples = nsamples
+        self._params = {
+            "n_background": int(n_background),
+            "seed": int(seed),
+            "nsamples": int(nsamples),
+            "background_pool_rows": int(len(background_data)),
+            "subsample_indices_sha256": _indices_digest(indices),
+        }
         self.explainer = shap.KernelExplainer(predict_fn, reduced_background)
         print("KernelSHAP ready.")
 
@@ -120,7 +171,7 @@ class KernelSHAP(SHAPStrategyBase):
         rng_state = np.random.get_state()
         np.random.seed(self.seed)
         try:
-            shap_values = self.explainer.shap_values(features, nsamples=100, silent=True)
+            shap_values = self.explainer.shap_values(features, nsamples=self.nsamples, silent=True)
         finally:
             np.random.set_state(rng_state)
         ms = (time.perf_counter() - start) * 1000
@@ -143,11 +194,21 @@ class AsyncPostHocSHAP(SHAPStrategyBase):
     Actual computation is dispatched as a FastAPI background task.
     """
 
-    def __init__(self, model, background_data: np.ndarray):
+    def __init__(self, model, background_data: np.ndarray, background_rows: int = 100):
         print("Initialising AsyncPostHocSHAP...")
+        self._params = {
+            "background_rows": int(background_rows),
+            "max_background_samples": int(background_rows),
+            "background_pool_rows": int(len(background_data)),
+            "feature_perturbation": "interventional",
+            # The hot path returns zeros by design; the real values come from
+            # compute_background() after the response is sent.
+            "defers_to_background_task": True,
+        }
         self.explainer = shap.TreeExplainer(
             model,
-            data=shap.maskers.Independent(background_data[:100], max_samples=100),
+            data=shap.maskers.Independent(background_data[:background_rows],
+                                          max_samples=background_rows),
             feature_perturbation="interventional"
         )
         print("AsyncPostHocSHAP ready.")
@@ -164,7 +225,7 @@ class AsyncPostHocSHAP(SHAPStrategyBase):
         return {str(i): float(v) for i, v in enumerate(fraud_shap)}
 
 
-SUBSAMPLE_SEED = 42  # recorded in benchmark_results.json metadata
+SUBSAMPLE_SEED = 42  # default; the seed actually used is recorded in each run manifest
 
 
 def load_strategy(strategy_name: str, model, background_data: np.ndarray, predict_fn=None,

@@ -1,4 +1,8 @@
 # Test dependencies for the inference sidecar — Python 3.13
 # Install alongside requirements.txt: pip install -r requirements.txt -r requirements-dev.txt
--r requirements.txt
+#
+# requirements-bench.txt is pulled in (and with it requirements.txt) because the
+# tests cover the benchmark harness's record and manifest contract, which is
+# defined in terms of Parquet.
+-r requirements-bench.txt
 pytest==9.1.1
