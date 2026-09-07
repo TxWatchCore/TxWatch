@@ -34,6 +34,18 @@ ml/models/background*.npy
 # (the .parquet holds per-transaction model outputs and stays out of the repo).
 docs/benchmark_runs/
 
+# ── Generated results ────────────────────────────────────────────────────────
+# Every table, figure input and summary under results/ is derived from the runs
+# in docs/benchmark_runs/ by analysis/build_results.py, so none of it is a
+# source: it is regenerable at any time with
+#   python analysis/build_results.py
+# and each file names the runs, commit and bootstrap seed it came from. Ignored
+# because a committed table would outlive the run it was computed from and there
+# would be no way to tell — the numbers the write-up quotes come from a fresh
+# regeneration, never from a copy in git. (The exact-TreeSHAP ground-truth cache
+# lands here too, and it holds per-transaction model outputs.)
+results/
+
 # ── Environment ──────────────────────────────────────────────────────────────
 .env
 .env.local

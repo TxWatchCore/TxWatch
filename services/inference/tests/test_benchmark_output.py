@@ -56,6 +56,37 @@ def test_records_hold_no_feature_values():
     assert "features" not in columns and "feature_vector" not in columns
 
 
+def test_every_schema_column_is_actually_filled():
+    """A column nobody writes is a measurement missing from every run.
+
+    Adding the deferred-explanation columns to the schema without filling them
+    here broke the first run that used them, and pyarrow's error named the column
+    but not the cause. The harness fills a column either directly or as one of
+    DEFERRED_COLUMNS, and this pins that the two sets cover the schema.
+    """
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parent.parent / "benchmark.py").read_text()
+    written = set()
+    for node in ast.walk(ast.parse(source)):
+        # batch["column"].append(...)
+        if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                and node.value.id == "batch" and isinstance(node.slice, ast.Constant)):
+            written.add(node.slice.value)
+
+    columns = {field.name for field in benchmark.RECORD_SCHEMA}
+    covered = written | set(benchmark.DEFERRED_COLUMNS)
+    assert columns - covered == set(), f"schema columns never filled: {columns - covered}"
+    assert covered - columns == set(), f"filled columns not in the schema: {covered - columns}"
+
+
+def test_deferred_columns_are_all_nullable():
+    """The synchronous harness writes null for each of them."""
+    for name in benchmark.DEFERRED_COLUMNS:
+        assert benchmark.RECORD_SCHEMA.field(name).nullable
+
+
 def test_importing_the_harness_does_not_run_it(capsys):
     """The harness has to be importable for tests and for the analysis script.
 
@@ -174,7 +205,7 @@ def test_conditions_note_is_recorded_even_where_power_cannot_be_read():
 
 @pytest.mark.parametrize("name", [
     "exact_tree", "reduced_tree_50", "reduced_tree_100", "reduced_tree_200",
-    "feature_sampled", "kernel", "async_posthoc",
+    "feature_sampled", "kernel_200", "kernel_500", "async_posthoc",
 ])
 def test_every_strategy_reports_its_resolved_config(name, synthetic_model, background,
                                                     predict_fn):
@@ -191,14 +222,19 @@ def test_every_strategy_reports_its_resolved_config(name, synthetic_model, backg
 
 def test_seeded_strategies_record_the_background_they_drew(synthetic_model, background,
                                                            predict_fn):
-    """The seed alone does not pin the sub-sample; the drawn rows' digest does."""
+    """The seed alone does not pin the sub-sample; the drawn rows' digest does.
+
+    Recorded under the same keys by every strategy that reduces a background, so
+    "which rows did this explain against?" has one answer shape in the manifest.
+    """
     from shap_strategies import load_strategy
 
-    for name in ("reduced_tree_50", "kernel"):
+    for name in ("reduced_tree_50", "reduced_tree_100", "kernel_200", "kernel_500"):
         params = load_strategy(name, model=synthetic_model, background_data=background,
                                predict_fn=predict_fn).config()["params"]
         assert params["seed"] == 42
-        assert len(params["subsample_indices_sha256"]) == 64
+        assert params["background_summary"] == "subsample"
+        assert len(params["background_indices_sha256"]) == 64
 
 
 # ── The manifest / records handoff ────────────────────────────────────────────
@@ -293,7 +329,7 @@ def _block(strategy, rep=0, warmup=1, timed=1, start=0):
 
 def test_analysis_loads_a_recorded_run(tmp_path):
     run_dir = tmp_path / "20260101T000000Z-aaaaaa"
-    _write_run(run_dir, _block("exact_tree", start=0) + _block("kernel", start=2))
+    _write_run(run_dir, _block("exact_tree", start=0) + _block("kernel_200", start=2))
 
     manifest, table = analyze_benchmark.load_run(run_dir)
     assert manifest["run_id"] == "testrun"
@@ -330,17 +366,17 @@ def test_analysis_notices_a_block_that_never_ran(tmp_path):
     """An interrupted run must not pass as a complete one."""
     run_dir = tmp_path / "run"
     manifest = _write_run(run_dir, _block("exact_tree"))
-    manifest["config"]["execution_order"]["0"].append("kernel")
+    manifest["config"]["execution_order"]["0"].append("kernel_200")
     (run_dir / "manifest.json").write_text(json.dumps(manifest))
 
     manifest, table = analyze_benchmark.load_run(run_dir)
-    assert any("kernel" in p and "no records" in p
+    assert any("kernel_200" in p and "no records" in p
                for p in analyze_benchmark.check(manifest, table, run_dir))
 
 
 def test_analysis_notices_a_missing_block_log(tmp_path):
     run_dir = tmp_path / "run"
-    _write_run(run_dir, _block("exact_tree") + _block("kernel", start=2),
+    _write_run(run_dir, _block("exact_tree") + _block("kernel_200", start=2),
                blocks=[{"block_index": 0, "rep": 0, "strategy": "exact_tree",
                         "position_in_rep": 0, "warmup": 1, "timed": 1,
                         "wall_start": "2026-01-01T00:00:00Z", "duration_ns": 1,

@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from contextlib import asynccontextmanager
 from typing import Optional
 
+from async_lag import AsyncLagRecorder, Dispatch
 from shap_strategies import load_strategy
 
 load_dotenv()
@@ -34,6 +35,8 @@ BACKGROUND_PATH = os.getenv("BACKGROUND_PATH", "../../ml/models/background_v3.np
 
 # ── Config (cont.) ─────────────────────────────────────────────────────────────
 TOP_FACTORS = int(os.getenv("TOP_FACTORS", "5"))
+# Bound on the deferred-explanation lag log. Only async_posthoc writes to it.
+ASYNC_LAG_CAPACITY = int(os.getenv("ASYNC_LAG_CAPACITY", "20000"))
 
 # ── Model state ──────────────────────────────────────────────────────────────
 model_session: Optional[rt.InferenceSession] = None
@@ -41,6 +44,12 @@ model_input_name: Optional[str] = None
 lgbm_model = None
 shap_strategy = None
 feature_names: list[str] = []
+
+# ── Deferred-explanation lag ─────────────────────────────────────────────────
+# Populated only under SHAP_STRATEGY=async_posthoc, where the explanation is not
+# in the response and its arrival time is otherwise unobservable. Readable at
+# GET /shap_lag.
+lag_recorder = AsyncLagRecorder(capacity=ASYNC_LAG_CAPACITY)
 
 
 def classify(risk_score: float, block_at: float = THRESHOLD, flag_at: float = FLAG_THRESHOLD) -> str:
@@ -168,6 +177,19 @@ def ready():
         raise HTTPException(status_code=503, detail="Model not loaded")
     return {"status": "ready", "model_version": MODEL_VERSION, "shap_strategy": SHAP_STRATEGY}
 
+@app.get("/shap_lag")
+def shap_lag(drain: bool = False):
+    """Recorded dispatch→completion lag for deferred explanations.
+
+    Only async_posthoc defers, so under every other strategy this is empty by
+    design. `drain=true` clears the buffer as it is read, so a long measurement
+    run can collect in chunks instead of losing the oldest records to the
+    capacity bound. All timestamps are this process's time.perf_counter_ns and
+    are comparable only with each other.
+    """
+    return lag_recorder.snapshot(drain=drain)
+
+
 @app.post("/infer", response_model=InferenceResponse)
 async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
     if model_session is None:
@@ -190,11 +212,12 @@ async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
 
     # For async strategy — dispatch background computation
     if SHAP_STRATEGY == "async_posthoc":
-        background_tasks.add_task(
-            _async_shap_background,
-            req.transaction_id,
-            features
-        )
+        # Timed at enqueue, which is still inside the handler: the recorded lag
+        # therefore starts marginally before the response is written, making it
+        # an upper bound on "how long after the response" rather than a flattering
+        # under-estimate.
+        dispatch = lag_recorder.dispatch(req.transaction_id)
+        background_tasks.add_task(_async_shap_background, dispatch, features)
         shap_values = None
 
     total_ms = (time.perf_counter() - total_start) * 1000
@@ -213,9 +236,26 @@ async def infer(req: InferenceRequest, background_tasks: BackgroundTasks):
     )
 
 
-async def _async_shap_background(transaction_id: str, features: np.ndarray):
-    """Background task for async post-hoc SHAP computation."""
-    print(f"[async_shap] Computing SHAP for {transaction_id}...")
-    shap_vals, ms = shap_strategy.compute_background(features)
-    print(f"[async_shap] Done for {transaction_id} in {ms:.1f}ms")
-    # In full system this would publish to Kafka
+async def _async_shap_background(dispatch: Dispatch, features: np.ndarray):
+    """Deferred SHAP, run by Starlette after the response has been sent.
+
+    Declared `async def`, so FastAPI runs it on the event loop rather than in the
+    threadpool: the computation therefore blocks other requests for its duration.
+    That is the behaviour being measured, and each record carries the worker
+    thread name so a lag figure can never be read without knowing which
+    execution model produced it.
+    """
+    lag_recorder.started(dispatch)
+    error = None
+    try:
+        shap_values = shap_strategy.compute_background(features)
+        # In full system this would publish to Kafka
+        del shap_values
+    except Exception as exc:
+        # Recorded rather than raised: the response has already been sent, so an
+        # unhandled task exception would vanish into the server log and leave the
+        # lag log with a hole where a measurement should be.
+        error = f"{type(exc).__name__}: {exc}"
+    record = lag_recorder.complete(dispatch, error=error)
+    outcome = f"failed: {error}" if error else f"available {record['lag_ns'] / 1e6:.1f}ms after dispatch"
+    print(f"[async_shap] {dispatch.transaction_id}: {outcome}")

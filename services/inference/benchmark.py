@@ -66,13 +66,18 @@ STRATEGIES = [
     "reduced_tree_200",
     "feature_sampled",
     "async_posthoc",
-    "kernel",
+    # Two pinned KernelSHAP configurations rather than one arbitrary nsamples,
+    # so its accuracy/latency trade-off is a curve instead of a single point.
+    "kernel_200",
+    "kernel_500",
 ]
 
-# KernelSHAP is ~1000x slower than the tree strategies, so it gets fewer
-# transactions. Unequal n is fine as long as it is recorded — the analysis
-# script reads the realised count per strategy from the records themselves.
-DEFAULT_CAPS = {"kernel": 20}
+# The kernel configurations cost nsamples × background_k model evaluations per
+# transaction (20,000 and 50,000 here), so they get fewer transactions. Unequal
+# n is fine as long as it is recorded — the analysis script reads the realised
+# count per strategy from the records themselves.
+KERNEL_STRATEGIES = [name for name in STRATEGIES if name.startswith("kernel")]
+DEFAULT_CAPS = {name: 20 for name in KERNEL_STRATEGIES}
 
 # The experimental design, defaulted rather than left to whoever runs it.
 # Five reps because a single pass cannot separate a strategy's cost from the
@@ -120,7 +125,32 @@ RECORD_SCHEMA = pa.schema([
     ("score", pa.float64()),
     ("shap_values", pa.list_(pa.float64())),  # ordered by feature index; null on error
     ("error", pa.string()),
+    # ── Deferred-explanation columns ─────────────────────────────────────────
+    # Null for every synchronous strategy. Populated by
+    # scripts/measure_async_lag.py, which drives a live sidecar under
+    # async_posthoc and joins the server's lag log onto its own requests. These
+    # come from the SERVER's perf_counter; client_rtt_ns is the driver's. Both
+    # are elapsed times and comparable as durations, but the instants are from
+    # different processes and must never be subtracted across.
+    ("dispatch_ns", pa.int64()),
+    ("task_start_ns", pa.int64()),
+    ("completion_ns", pa.int64()),
+    ("lag_ns", pa.int64()),               # completion - dispatch: the headline figure
+    ("dispatch_wait_ns", pa.int64()),     # task_start - dispatch: queueing
+    ("deferred_compute_ns", pa.int64()),  # completion - task_start: computation
+    ("inflight_at_dispatch", pa.int32()),
+    ("worker", pa.string()),              # thread that ran it, i.e. the execution model
+    ("client_rtt_ns", pa.int64()),        # driver-side round trip, for context
 ])
+
+# The columns above that only a deferred-explanation run populates. This harness
+# writes null for each of them; naming them in one place means adding a column to
+# the schema without deciding what a synchronous run puts in it fails loudly at
+# the first block rather than silently recording nulls.
+DEFERRED_COLUMNS = (
+    "dispatch_ns", "task_start_ns", "completion_ns", "lag_ns", "dispatch_wait_ns",
+    "deferred_compute_ns", "inflight_at_dispatch", "worker", "client_rtt_ns",
+)
 
 
 # ── Provenance helpers ────────────────────────────────────────────────────────
@@ -133,7 +163,7 @@ def _sh(*cmd) -> str | None:
         return None
 
 
-def _sha256_file(path: Path) -> str | None:
+def sha256_file(path: Path) -> str | None:
     if not path.exists():
         return None
     h = hashlib.sha256()
@@ -143,7 +173,7 @@ def _sha256_file(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def _file_provenance(path: Path) -> dict:
+def file_provenance(path: Path) -> dict:
     if not path.exists():
         return {"path": str(path.relative_to(REPO_ROOT)), "present": False}
     stat = path.stat()
@@ -151,7 +181,7 @@ def _file_provenance(path: Path) -> dict:
         "path": str(path.relative_to(REPO_ROOT)),
         "present": True,
         "bytes": stat.st_size,
-        "sha256": _sha256_file(path),
+        "sha256": sha256_file(path),
     }
 
 
@@ -179,11 +209,11 @@ def _total_ram_gb() -> float | None:
         return None
 
 
-def _load_average() -> list[float] | None:
+def load_average() -> list[float] | None:
     return [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else None
 
 
-def _thermal_state() -> dict:
+def thermal_state() -> dict:
     """Thermal and throttling state — cheap enough to sample between blocks.
 
     macOS reports a CPU speed limit and a thermal warning level here once it
@@ -203,7 +233,7 @@ def _thermal_state() -> dict:
     }
 
 
-def _power_state() -> dict:
+def power_state() -> dict:
     """Power, thermal and power-management settings.
 
     A laptop on battery, in low-power mode, or thermally throttled produces
@@ -218,7 +248,7 @@ def _power_state() -> dict:
 
     batt = _sh("pmset", "-g", "batt")
     settings = _sh("pmset", "-g")
-    thermal = _thermal_state()
+    thermal = thermal_state()
 
     percent = re.search(r"(\d+)%", batt) if batt else None
     low_power = re.search(r"lowpowermode\s+(\d)", settings) if settings else None
@@ -240,7 +270,7 @@ def _power_state() -> dict:
     }
 
 
-def _environment() -> dict:
+def environment_provenance() -> dict:
     dirty = _sh("git", "status", "--porcelain")
     return {
         "git": {
@@ -268,8 +298,8 @@ def _environment() -> dict:
             "cpu_count_logical": os.cpu_count(),
             "total_ram_gb": _total_ram_gb(),
         },
-        "power_at_start": _power_state(),
-        "load_average_at_start": _load_average(),
+        "power_at_start": power_state(),
+        "load_average_at_start": load_average(),
     }
 
 
@@ -395,8 +425,8 @@ def load_transactions(n_rows: int, encoders: dict) -> tuple[np.ndarray, np.ndarr
 
     provenance = {
         "source_files": {
-            "train_transaction.csv": _file_provenance(tx_path),
-            "train_identity.csv": _file_provenance(idn_path),
+            "train_transaction.csv": file_provenance(tx_path),
+            "train_identity.csv": file_provenance(idn_path),
         },
         "selection": {"policy": "head", "rows_requested": n_rows, "rows_obtained": len(X)},
         "encoded_matrix": {
@@ -416,10 +446,50 @@ def load_transactions(n_rows: int, encoders: dict) -> tuple[np.ndarray, np.ndarr
 
 
 # ── Harness ───────────────────────────────────────────────────────────────────
-def make_run_id(tag: str | None) -> str:
+def make_run_id(tag: str | None, commit: str | None = None) -> str:
+    """Timestamp, commit, random suffix, tag.
+
+    The commit is in the directory name, not only in the manifest, so a listing
+    of runs shows which code produced each one without opening anything. The
+    random suffix keeps two runs started in the same second distinct.
+    """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    suffix = os.urandom(3).hex()
-    return f"{stamp}-{suffix}-{tag}" if tag else f"{stamp}-{suffix}"
+    if commit is None:
+        commit = _sh("git", "rev-parse", "--short", "HEAD") or "nogit"
+    parts = [stamp, commit, os.urandom(3).hex()]
+    if tag:
+        parts.append(tag)
+    return "-".join(parts)
+
+
+def claim_run_dir(run_dir: Path) -> Path:
+    """Create a run directory, refusing to reuse one that already exists.
+
+    Runs are immutable: a measurement is a historical fact about a machine at a
+    moment, and overwriting one destroys the only evidence for whatever was
+    published from it. Adding runs is the only way to change the record.
+    """
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise SystemExit(
+            f"{run_dir} already exists. Runs are never overwritten — only added. "
+            "Drop --run-id to get a fresh one, or delete that directory deliberately "
+            "if it holds a failed run."
+        ) from None
+    return run_dir
+
+
+def seal_run(*paths: Path) -> None:
+    """Make the recorded files read-only once the run is complete.
+
+    Belt and braces alongside claim_run_dir: the directory name cannot be reused
+    and the files inside cannot be edited in place, so a published number stays
+    traceable to bytes that have not moved since.
+    """
+    for path in paths:
+        if path.exists():
+            path.chmod(0o444)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -438,8 +508,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                         f"{DEFAULT_WARMUP})")
     p.add_argument("--strategies", default=",".join(STRATEGIES),
                    help="comma-separated subset of strategies to run")
-    p.add_argument("--kernel-transactions", type=int, default=DEFAULT_CAPS["kernel"],
-                   help=f"cap for the kernel strategy (default: {DEFAULT_CAPS['kernel']})")
+    p.add_argument("--kernel-transactions", type=int, default=DEFAULT_CAPS["kernel_200"],
+                   help="cap for the kernel_* strategies, which cost tens of thousands of "
+                        f"model evaluations per transaction (default: "
+                        f"{DEFAULT_CAPS['kernel_200']})")
     p.add_argument("--order-seed", type=int, default=7,
                    help="seed for the per-rep strategy execution order (default: 7)")
     p.add_argument("--no-shuffle", action="store_true",
@@ -477,11 +549,11 @@ def main(argv=None) -> int:
 
     caps = {
         name: min(args.transactions,
-                  args.kernel_transactions if name == "kernel" else args.transactions)
+                  args.kernel_transactions if name in KERNEL_STRATEGIES else args.transactions)
         for name in strategies
     }
 
-    environment = _environment()
+    environment = environment_provenance()
     print(f"Run {run_id}")
     print(f"  commit {environment['git']['commit_short']}"
           f"{' (DIRTY TREE)' if environment['git']['dirty'] else ''}, "
@@ -511,9 +583,9 @@ def main(argv=None) -> int:
     if conditions["waived"]:
         print(f"  WAIVED: {', '.join(conditions['failed'])} (--allow-degraded)")
 
-    # Created only once the run is going ahead, so a refused preflight does not
+    # Claimed only once the run is going ahead, so a refused preflight does not
     # litter the runs directory with empty measurement-free directories.
-    run_dir.mkdir(parents=True, exist_ok=True)
+    claim_run_dir(run_dir)
 
     # ── Artifacts ────────────────────────────────────────────────────────────
     print("Loading v3 model + artifacts...")
@@ -550,6 +622,17 @@ def main(argv=None) -> int:
         strategy_meta[name] = {**built[name].config(), "init_ns": init_ns,
                                "transactions_per_rep": caps[name]}
 
+    # Every strategy must attribute the same space, or differencing their
+    # attributions is meaningless. Checked here rather than trusted, because the
+    # failure is silent: probability-space and log-odds attributions are both
+    # plausible-looking numbers of the same shape.
+    spaces = {name: meta["output_space"] for name, meta in strategy_meta.items()}
+    if len(set(spaces.values())) > 1:
+        raise SystemExit(f"strategies disagree on output space: {spaces}. "
+                         "Their SHAP values are not comparable.")
+    output_space = next(iter(spaces.values()))
+    print(f"\nAll {len(strategies)} strategies attribute: {output_space}")
+
     # ── Execution order ──────────────────────────────────────────────────────
     order = build_execution_order(strategies, args.reps, args.order_seed,
                                   shuffle=not args.no_shuffle)
@@ -567,6 +650,10 @@ def main(argv=None) -> int:
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id,
+        # Which experiment produced this run, and so which record columns carry
+        # data. scripts/measure_async_lag.py writes "async_lag" runs in the same
+        # format, read by the same analysis script.
+        "run_kind": "strategy_latency",
         "tag": args.tag,
         "status": "running",
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -581,6 +668,12 @@ def main(argv=None) -> int:
             "features": FEATURES,
             "n_features": len(FEATURES),
             "strategies": strategies,
+            # The space every strategy in this run attributes. Stated at the run
+            # level as well as per strategy because it belongs in the methods
+            # section: these are log-odds attributions, so their magnitudes are
+            # not probability changes and an MAE in these units is not an error
+            # in risk score.
+            "output_space": output_space,
             "reps": args.reps,
             "warmup_per_block": args.warmup,
             "transactions_per_block": caps,
@@ -600,12 +693,12 @@ def main(argv=None) -> int:
         "blocks": [],
         "dataset": dataset,
         "artifacts": {
-            "txwatch_v3.onnx": _file_provenance(onnx_path),
-            "txwatch_v3_lgbm.pkl": _file_provenance(lgbm_path),
-            "encoders_v3.pkl": _file_provenance(encoders_path),
+            "txwatch_v3.onnx": file_provenance(onnx_path),
+            "txwatch_v3_lgbm.pkl": file_provenance(lgbm_path),
+            "encoders_v3.pkl": file_provenance(encoders_path),
             # Not tracked in git (contains real IEEE-CIS rows); the hash proves a
             # regenerated copy is identical to the one measured here.
-            "background_v3.npy": _file_provenance(background_path),
+            "background_v3.npy": file_provenance(background_path),
         },
         "environment": environment,
         "records": {
@@ -641,7 +734,7 @@ def main(argv=None) -> int:
 
                 block_wall_start = time.time_ns()
                 block_start = time.perf_counter_ns()
-                block_load_start = _load_average()
+                block_load_start = load_average()
                 first_order_index = order_index
 
                 batch = {field.name: [] for field in RECORD_SCHEMA}
@@ -684,8 +777,22 @@ def main(argv=None) -> int:
                     batch["score"].append(score)
                     batch["shap_values"].append(values)
                     batch["error"].append(error)
+                    # Nothing is deferred here: this harness computes SHAP inline
+                    # and measures it directly. Those columns belong to
+                    # scripts/measure_async_lag.py.
+                    for column in DEFERRED_COLUMNS:
+                        batch[column].append(None)
                     order_index += 1
 
+                # Caught here rather than by pyarrow's column-length error, which
+                # names a column but not the reason: a schema column nobody fills
+                # is a measurement silently missing from every run.
+                lengths = {name: len(values) for name, values in batch.items()}
+                if len(set(lengths.values())) != 1:
+                    raise SystemExit(
+                        "record columns have inconsistent lengths, so a schema column is "
+                        f"not being filled: {lengths}"
+                    )
                 # One row group per block, so a long run leaves a readable file
                 # even if it is interrupted part way through.
                 writer.write_table(pa.table(batch, schema=RECORD_SCHEMA))
@@ -707,10 +814,10 @@ def main(argv=None) -> int:
                     "perf_end_ns": block_end,
                     "duration_ns": block_end - block_start,
                     "load_average_at_start": block_load_start,
-                    "load_average_at_end": _load_average(),
+                    "load_average_at_end": load_average(),
                     # Sampled per block: a throttle that begins mid-run is
                     # visible as the block where this flips.
-                    "thermal_at_end": _thermal_state(),
+                    "thermal_at_end": thermal_state(),
                 })
                 block_index += 1
                 # Rewritten every block, so an interrupted run still carries the
@@ -728,16 +835,18 @@ def main(argv=None) -> int:
     manifest["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     manifest["clock"]["perf_counter_ns_at_end"] = time.perf_counter_ns()
     manifest["clock"]["wall_time_ns_at_end"] = time.time_ns()
-    manifest["environment"]["power_at_end"] = _power_state()
-    manifest["environment"]["load_average_at_end"] = _load_average()
+    manifest["environment"]["power_at_end"] = power_state()
+    manifest["environment"]["load_average_at_end"] = load_average()
     manifest["records"]["rows"] = rows_written
     manifest["records"]["bytes"] = records_path.stat().st_size
-    manifest["records"]["sha256"] = _sha256_file(records_path)
+    manifest["records"]["sha256"] = sha256_file(records_path)
     manifest["counts"] = {"records_written": rows_written, "errors": errors,
                           "blocks": block_index}
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    seal_run(records_path, manifest_path)
 
     print(f"\n{rows_written} records, {errors} errors → {run_dir}")
+    print("Run sealed read-only; add new runs rather than editing this one.")
     print(f"Analyse with: python analyze_benchmark.py {run_dir}")
     return 0
 

@@ -1,0 +1,15 @@
+# Dependencies for the results builder — Python 3.13. Install on its own:
+#     pip install -r analysis/requirements.txt
+#
+# Exact pins only, and deliberately just these two. build_results.py imports the
+# service's analyze_benchmark, fidelity and exact_cache modules, which between
+# them need nothing but numpy and pyarrow — no onnxruntime, no shap, no pandas,
+# because this step reads recorded measurements and never computes one. That is
+# what lets the whole analysis run in a small environment (CI, a fresh clone) on
+# runs recorded elsewhere.
+#
+# The test suite additionally needs pytest, pinned in
+# services/inference/requirements-dev.txt:
+#     pip install -r analysis/requirements.txt -r services/inference/requirements-dev.txt
+numpy==2.4.6
+pyarrow==22.0.0

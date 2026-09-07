@@ -7,8 +7,13 @@ lives here, so the same run can be re-analysed without re-measuring. This is
 currently a stub: it loads a run, reports the measurement conditions, checks the
 raw file against its manifest — including that every block holds exactly the
 declared number of warmup records, so the exclusion can be audited rather than
-taken on trust — and prints the record inventory. Latency percentiles and MAE
-versus exact TreeSHAP come next and will read the same two files.
+taken on trust — and prints the record inventory.
+
+For an `async_lag` run it also reports the deliverable that turns "the
+explanation arrives shortly after the response" into a measurement: the
+dispatch-to-completion distribution at p50/p95/p99 with bootstrap confidence
+intervals, split into queueing and computation. Strategy-latency percentiles and
+MAE versus exact TreeSHAP come next and will read the same two files.
 
     python analyze_benchmark.py                             # newest run
     python analyze_benchmark.py docs/benchmark_runs/<run_id>
@@ -20,8 +25,15 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+# Bootstrap settings. Fixed, so two people analysing the same run get the same
+# interval; recorded in the printed output so a quoted figure is reproducible.
+BOOTSTRAP_RESAMPLES = 10000
+BOOTSTRAP_SEED = 12345
+CI_LEVEL = 0.95
 
 SERVICE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SERVICE_DIR.parents[1]
@@ -125,6 +137,77 @@ def throttled_blocks(manifest: dict) -> list[dict]:
             if (b.get("thermal_at_end") or {}).get("throttled")]
 
 
+# ── Distributions ─────────────────────────────────────────────────────────────
+def percentile_ci(values, q: float, resamples: int = BOOTSTRAP_RESAMPLES,
+                  seed: int = BOOTSTRAP_SEED, level: float = CI_LEVEL) -> dict | None:
+    """A percentile and a bootstrap confidence interval for it.
+
+    A p99 from 200 samples is a point estimate with real uncertainty around it,
+    and quoting it bare invites a reader to treat it as exact. The interval is a
+    percentile bootstrap: resample the observations with replacement, take the
+    same percentile of each resample, and report the middle `level` of those.
+
+    Returns None for an empty sample rather than a misleading zero.
+    """
+    sample = np.asarray([v for v in values if v is not None], dtype=np.float64)
+    if sample.size == 0:
+        return None
+
+    point = float(np.percentile(sample, q))
+    if sample.size == 1:
+        # One observation carries no information about spread; say so instead of
+        # printing a zero-width interval that looks like precision.
+        return {"n": 1, "percentile": q, "value": point, "ci_low": None, "ci_high": None,
+                "ci_level": level, "resamples": 0, "seed": seed}
+
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, sample.size, size=(resamples, sample.size))
+    stats = np.percentile(sample[draws], q, axis=1)
+    tail = (1.0 - level) / 2.0
+    return {
+        "n": int(sample.size),
+        "percentile": q,
+        "value": point,
+        "ci_low": float(np.percentile(stats, tail * 100)),
+        "ci_high": float(np.percentile(stats, (1.0 - tail) * 100)),
+        "ci_level": level,
+        "resamples": resamples,
+        "seed": seed,
+    }
+
+
+def measured_column(table, column: str, strategy: str | None = None) -> list:
+    """Values of one column over the measured (non-warmup, error-free) records."""
+    rows = table.select(["strategy", "warmup", "error", column]).to_pylist()
+    return [row[column] for row in rows
+            if not row["warmup"] and not row["error"] and row[column] is not None
+            and (strategy is None or row["strategy"] == strategy)]
+
+
+def lag_distribution(table) -> dict:
+    """The deliverable: when a deferred explanation actually becomes available.
+
+    Reported for the whole lag (enqueue to completion) and for its two parts, so
+    a slow figure can be attributed to queueing or to the computation rather than
+    left ambiguous.
+    """
+    summary = {}
+    for name, column in (("lag", "lag_ns"),
+                         ("dispatch_wait", "dispatch_wait_ns"),
+                         ("deferred_compute", "deferred_compute_ns")):
+        values = [v / 1e6 for v in measured_column(table, column)]  # ns → ms
+        summary[name] = {q: percentile_ci(values, q) for q in (50, 95, 99)}
+        summary[name]["n"] = len(values)
+        summary[name]["max"] = max(values) if values else None
+    depth = measured_column(table, "inflight_at_dispatch")
+    summary["inflight_at_dispatch"] = {
+        "max": max(depth) if depth else None,
+        "mean": round(sum(depth) / len(depth), 2) if depth else None,
+    }
+    summary["workers"] = sorted({w for w in measured_column(table, "worker")})
+    return summary
+
+
 def inventory(manifest: dict, table) -> list[dict]:
     """Per-strategy record counts. Counting only — no latency maths here yet."""
     rows = table.select(["strategy", "warmup", "error", "shap_values"]).to_pylist()
@@ -145,6 +228,46 @@ def inventory(manifest: dict, table) -> list[dict]:
         elif entry["vector_len"] is None and row["shap_values"] is not None:
             entry["vector_len"] = len(row["shap_values"])
     return list(per_strategy.values())
+
+
+def _fmt(entry: dict | None) -> str:
+    if entry is None:
+        return "          no data"
+    if entry["ci_low"] is None:
+        return f"{entry['value']:>8.2f} ms  (single observation, no interval)"
+    return (f"{entry['value']:>8.2f} ms  95% CI [{entry['ci_low']:.2f}, "
+            f"{entry['ci_high']:.2f}]")
+
+
+def print_lag_report(manifest: dict, table) -> None:
+    """The Step 3 deliverable: what "explanation available shortly after" means."""
+    summary = lag_distribution(table)
+    lag = summary["lag"]
+    print("\ndeferred explanation lag — enqueue to SHAP completion")
+    print(f"  n={lag['n']} measured, concurrency="
+          f"{manifest['config'].get('concurrency')}, "
+          f"worker(s)={summary['workers'] or ['-']}")
+    if not lag["n"]:
+        print("  no completed deferred explanations in this run")
+        return
+    for q in (50, 95, 99):
+        print(f"  p{q:<3}{_fmt(lag[q])}")
+    print(f"  max     {lag['max']:>8.2f} ms")
+    print(f"  of which queueing (enqueue → task start): p50 "
+          f"{summary['dispatch_wait'][50]['value']:.2f} ms, p95 "
+          f"{summary['dispatch_wait'][95]['value']:.2f} ms")
+    print(f"           computation (task start → done):  p50 "
+          f"{summary['deferred_compute'][50]['value']:.2f} ms, p95 "
+          f"{summary['deferred_compute'][95]['value']:.2f} ms")
+    depth = summary["inflight_at_dispatch"]
+    print(f"  in-flight explanations at enqueue: mean {depth['mean']}, max {depth['max']}")
+    print(f"  intervals: percentile bootstrap, {lag[50]['resamples']} resamples, "
+          f"seed {lag[50]['seed']}")
+    p95 = lag[95]
+    print(f"\n  => the explanation is available {p95['value']:.0f} ms after the response "
+          f"at p95 (95% CI {p95['ci_low']:.0f}–{p95['ci_high']:.0f} ms),")
+    print(f"     {lag[50]['value']:.0f} ms at p50. Measured from enqueue, which precedes "
+          "the response write, so these are upper bounds.")
 
 
 def main(argv=None) -> int:
@@ -170,6 +293,7 @@ def main(argv=None) -> int:
     if power.get("captured"):
         print(f"power      ac={power['on_ac_power']} battery={power['battery_percent']}% "
               f"low_power_mode={power['low_power_mode']}")
+    print(f"kind       {manifest.get('run_kind', 'strategy_latency')}")
     print(f"config     {cfg['reps']} rep(s), {cfg['warmup_per_block']} warmup/block, "
           f"{cfg['n_features']} features, order_seed={cfg['order_seed']}, "
           f"shuffled={cfg['shuffle_strategy_order']}")
@@ -205,6 +329,9 @@ def main(argv=None) -> int:
         print(f"{entry['strategy']:<18}{entry['records']:>9}{entry['warmup']:>8}"
               f"{entry['measured']:>10}{entry['errors']:>8}"
               f"{entry['vector_len'] if entry['vector_len'] is not None else '-':>8}")
+
+    if manifest.get("run_kind") == "async_lag":
+        print_lag_report(manifest, table)
 
     if args.blocks:
         print(f"\n{'#':>3} {'rep':>4} {'pos':>4} {'strategy':<18}{'started':<26}"

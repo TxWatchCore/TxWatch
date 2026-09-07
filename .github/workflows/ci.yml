@@ -85,6 +85,41 @@ jobs:
         working-directory: services/${{ matrix.service }}
         run: pytest -v --tb=short
 
+  # ── Results builder ─────────────────────────────────────────────────────────
+  # The analysis step is the only place a published number is computed, so it is
+  # exercised on every push rather than only when someone runs a benchmark.
+  # docs/benchmark_runs/ is gitignored and CI therefore has no recorded run:
+  # --smoke synthesises one and drives the whole chain — load, cross-check
+  # against the manifest, exclude warmups, bootstrap, join fidelity on
+  # TransactionID, render — in about a second.
+  #
+  # Deliberately installed with analysis/requirements.txt alone (numpy and
+  # pyarrow), not the inference service's stack. The three tests that compare
+  # the analysis's synthetic schema against the harness's real RECORD_SCHEMA
+  # skip here for want of the harness's imports; the inference job covers that
+  # schema, and pulling onnxruntime, shap and lightgbm into this job to un-skip
+  # three tests is not worth the minutes. `-r s` prints the skips so they stay
+  # visible rather than silently becoming zero coverage.
+  analysis:
+    name: Results builder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: analysis/requirements.txt
+
+      - name: Install
+        run: pip install -r analysis/requirements.txt pytest==9.1.1
+
+      - name: Test
+        run: pytest analysis/tests -v --tb=short -r s
+
+      - name: Smoke
+        run: python analysis/build_results.py --smoke
+
   # ── End-to-end smoke test ───────────────────────────────────────────────────
   # Brings up the real dependencies via docker compose and drives a transaction
   # through feature -> inference -> Kafka -> audit -> PostgreSQL.

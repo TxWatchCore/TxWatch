@@ -5,6 +5,23 @@ Each version is scored on the SAME stratified test rows (random_state=42, the
 split used in training) so the numbers are directly comparable. Each version is
 reported at its own operating threshold. v3 is encoded with the saved production
 encoders so its metrics match what the deployed service actually serves.
+
+Three groups of numbers per version, because no single one of them is honest on
+its own at this class balance:
+
+  threshold-free   ROC-AUC and PR-AUC. ROC-AUC is reported for continuity with
+                   the literature, but at ~3.5% fraud it is dominated by the
+                   negative class and flatters every model; PR-AUC is the one to
+                   read. Its floor is the prevalence, not 0.5, so the no-skill
+                   baseline is printed next to it.
+  BLOCK tier       precision/recall/F1 at the version's own operating threshold
+                   — the transactions the system refuses outright.
+  FLAG tier        capture rate at FLAG_THRESHOLD: the fraction of true fraud
+                   that receives *some* intervention. Recall at the BLOCK
+                   threshold understates the system, because a transaction
+                   scoring 0.7 is reviewed, not ignored. Reported with the
+                   flagged volume, since a capture rate quoted without its
+                   review cost is the same kind of half-truth as ROC-AUC here.
 """
 import pickle
 from pathlib import Path
@@ -12,13 +29,20 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import onnxruntime as rt
-from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score
+from sklearn.metrics import (average_precision_score, f1_score, precision_score,
+                             recall_score, roc_auc_score)
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 TARGET = "isFraud"
+
+# The lower tier the service actually implements: scores at or above this are
+# reviewed rather than blocked. Mirrors FLAG_THRESHOLD in
+# services/inference/main.py — the two must be kept in step, or the reported
+# capture rate describes a tier the deployed system does not have.
+FLAG_THRESHOLD = 0.50
 
 print("Loading data...")
 tx = pd.read_csv(DATA_DIR / "train_transaction.csv")
@@ -30,7 +54,9 @@ y = df[TARGET].values
 idx = np.arange(len(df))
 _, test_idx = train_test_split(idx, test_size=0.2, random_state=42, stratify=y)
 y_test = y[test_idx]
-print(f"Held-out test rows: {len(test_idx)} ({y_test.mean():.3%} fraud)\n")
+# Constant across versions (one shared split), so the PR-AUC baseline is too.
+PREVALENCE = y_test.mean()
+print(f"Held-out test rows: {len(test_idx)} ({PREVALENCE:.3%} fraud)\n")
 
 
 def _encode_fresh(frame, cat_cols):
@@ -95,11 +121,36 @@ for version, (builder, threshold) in CONFIGS.items():
         preds = sess.run(None, {sess.get_inputs()[0].name: X_test})
         y_prob = np.array([p[1] for p in preds[1]])
         y_pred = (y_prob >= threshold).astype(int)
+        y_flag = (y_prob >= FLAG_THRESHOLD).astype(int)
 
-        print(f"--- {version} at threshold {threshold} ---")
-        print(f"ROC-AUC:   {roc_auc_score(y_test, y_prob):.4f}")
-        print(f"Precision: {precision_score(y_test, y_pred, zero_division=0):.4f}")
-        print(f"Recall:    {recall_score(y_test, y_pred, zero_division=0):.4f}")
-        print(f"F1:        {f1_score(y_test, y_pred, zero_division=0):.4f}\n")
+        print(f"--- {version} ---")
+        # Threshold-free. average_precision_score, not auc(recall, precision):
+        # the trapezoidal reading of a PR curve interpolates between operating
+        # points that no threshold produces and is optimistically biased.
+        print("  ranking quality (threshold-free)")
+        print(f"    ROC-AUC:   {roc_auc_score(y_test, y_prob):.4f}")
+        print(f"    PR-AUC:    {average_precision_score(y_test, y_prob):.4f}"
+              f"   (no-skill baseline {PREVALENCE:.4f})")
+
+        print(f"  BLOCK tier — threshold {threshold}")
+        print(f"    Precision: {precision_score(y_test, y_pred, zero_division=0):.4f}")
+        print(f"    Recall:    {recall_score(y_test, y_pred, zero_division=0):.4f}")
+        print(f"    F1:        {f1_score(y_test, y_pred, zero_division=0):.4f}")
+
+        print(f"  FLAG tier — threshold {FLAG_THRESHOLD} (any intervention)")
+        print(f"    Capture:   {recall_score(y_test, y_flag, zero_division=0):.4f}"
+              f"   (true fraud receiving review or block)")
+        print(f"    Precision: {precision_score(y_test, y_flag, zero_division=0):.4f}")
+        print(f"    Volume:    {y_flag.mean():.3%} of transactions"
+              f"   ({int(y_flag.sum())} of {len(y_flag)} to review)\n")
     except Exception as e:
         print(f"Could not evaluate {version}: {e}\n")
+
+# v1 and v2 predate the two-tier scheme: they were trained and thresholded as
+# single-cutoff blockers, and their operating threshold above (0.83) is a BLOCK
+# cutoff with no review tier behind it. Their FLAG-tier rows are therefore a
+# retrospective measurement — what capture rate those models *would* have
+# reached had they been deployed under v3's tiering — not a property of how they
+# ran. Say so wherever these numbers are quoted.
+print(f"FLAG tier at {FLAG_THRESHOLD} matches the deployed v3 configuration; for v1/v2 "
+      "it is retrospective (they shipped as single-cutoff blockers).")
